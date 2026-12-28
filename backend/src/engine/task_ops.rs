@@ -1,10 +1,14 @@
+use std::collections::HashMap;
+
 use chrono::Utc;
+use futures::StreamExt;
 use futures::future::join_all;
 use serde_json::Value;
 
 use super::WorkflowEngine;
 use super::error::EngineError;
 use super::rows::{TaskLogRow, TaskRow, TaskSummaryRow};
+use super::search_query;
 use crate::models::*;
 
 impl WorkflowEngine {
@@ -90,6 +94,7 @@ impl WorkflowEngine {
                         poll_count: r.poll_count + 1,
                         retry_count: r.retry_count,
                         priority: r.priority,
+                        worker_id: worker_id.map(str::to_string),
                         env_vars: r.env_vars,
                     }));
                 }
@@ -174,8 +179,9 @@ impl WorkflowEngine {
 
         let db = self.shards.shard_for(&update.workflow_instance_id);
 
-        sqlx::query(
-            "UPDATE task SET status = $2, output_data = $3, update_time = $4, end_time = CASE WHEN $5 THEN $4 ELSE end_time END, worker_id = COALESCE($6, worker_id), reason_for_incompletion = $7 WHERE task_id = $1",
+        let updated = sqlx::query(
+            "UPDATE task SET status = $2, output_data = $3, update_time = $4, end_time = CASE WHEN $5 THEN $4 ELSE end_time END, worker_id = COALESCE($6, worker_id), reason_for_incompletion = $7 WHERE task_id = $1 \
+             AND status NOT IN ('COMPLETED', 'COMPLETED_WITH_ERRORS', 'SKIPPED', 'FAILED', 'FAILED_WITH_TERMINAL_ERROR', 'TIMED_OUT', 'CANCELED')",
         )
         .bind(&update.task_id)
         .bind(&status_str)
@@ -196,6 +202,16 @@ impl WorkflowEngine {
             let _ = self.delete_task_routing(&update.task_id).await;
         }
 
+        // A finished task keeps its result: this is a repeated report, or a late
+        // one for an attempt that timed out and may have been retried since.
+        // Finish what a failed earlier call may have left undone.
+        if updated.rows_affected() == 0 {
+            tracing::warn!(task_id = %update.task_id, status = %status_str, "Ignoring update of a finished task");
+            self.retry_or_advance(&update.workflow_instance_id, &update.task_id)
+                .await?;
+            return Ok(update.task_id.clone());
+        }
+
         if update.status == TaskStatus::Completed
             || update.status == TaskStatus::CompletedWithErrors
         {
@@ -204,45 +220,11 @@ impl WorkflowEngine {
             || update.status == TaskStatus::FailedWithTerminalError
             || update.status == TaskStatus::TimedOut
         {
-            // Conditional retry: if the task_def specifies retry_on_errors,
-            // only retry when the failure reason matches one of those patterns.
-            // FailedWithTerminalError is never retried.
-            if update.status == TaskStatus::Failed
-                && let Ok(task) = self.get_task(&update.task_id).await
-                && let Ok(task_def) = self.get_task_def(&task.task_def_name).await
-                && !task_def.retry_on_errors.is_empty()
-            {
-                let reason = update.reason_for_incompletion.as_deref().unwrap_or("");
-                let matches = task_def
-                    .retry_on_errors
-                    .iter()
-                    .any(|pattern| reason.contains(pattern.as_str()));
-                if !matches {
-                    tracing::info!(
-                        task_id = %update.task_id,
-                        reason = %reason,
-                        patterns = ?task_def.retry_on_errors,
-                        "Task failure does not match retry_on_errors patterns, skipping retry"
-                    );
-                    self.fail_workflow(
-                        &update.workflow_instance_id,
-                        update.reason_for_incompletion.as_deref(),
-                        "FAILED",
-                    )
-                    .await?;
-                    return Ok(update.task_id.clone());
-                }
-            }
-
-            let wf_status = if update.status == TaskStatus::TimedOut {
-                "TIMED_OUT"
-            } else {
-                "FAILED"
-            };
-            self.fail_workflow(
+            self.handle_task_failure(
                 &update.workflow_instance_id,
+                &update.task_id,
+                &update.status,
                 update.reason_for_incompletion.as_deref(),
-                wf_status,
             )
             .await?;
         }
@@ -291,74 +273,106 @@ impl WorkflowEngine {
             return Ok(vec![]);
         }
 
-        let mut tasks = Vec::with_capacity(task_ids.len());
-        for task_id in &task_ids {
-            let result = async {
-                if let Some((_wf_id, db)) = self.resolve_task_shard(task_id).await?
-                    && let Some(r) = sqlx::query_as::<_, TaskRow>("SELECT * FROM task WHERE task_id = $1")
-                        .bind(task_id)
-                        .fetch_optional(db)
-                        .await
-                        .map_err(|e| EngineError::Database(e.to_string()))?
-                    {
-                        let db = self.shards.shard_for(&r.workflow_instance_id);
-                        let now = Utc::now();
-                        let updated = sqlx::query(
-                            "UPDATE task SET status = 'IN_PROGRESS', start_time = $2, update_time = $2, poll_count = poll_count + 1, worker_id = $3 WHERE task_id = $1 AND status = 'SCHEDULED'",
-                        )
-                        .bind(task_id)
-                        .bind(now)
-                        .bind(worker_id)
-                        .execute(db)
-                        .await
-                        .map_err(|e| EngineError::Database(e.to_string()))?;
+        let (mut tasks, failed) = self.claim_tasks(&task_ids, worker_id).await;
+        for task_id in failed {
+            // Put it back in the queue so the task is not lost.
+            let _ = self.queue.enqueue(&queue_name, &task_id).await;
+        }
+        if tasks.len() < task_ids.len() {
+            tracing::warn!(
+                queue = %queue_name,
+                dequeued = task_ids.len(),
+                claimed = tasks.len(),
+                "Batch poll: some tasks were missing, no longer SCHEDULED or put back"
+            );
+        }
+        // Highest priority first, then oldest first: the claim returns no order
+        tasks.sort_by_key(|t| (std::cmp::Reverse(t.priority), t.scheduled_time));
+        Ok(tasks)
+    }
 
-                        // Task already claimed or terminated — discard this duplicate queue entry.
-                        if updated.rows_affected() == 0 {
-                            tracing::warn!(
-                                task_id = %task_id,
-                                current_status = %r.status,
-                                "Batch poll: task is no longer SCHEDULED; discarding stale queue message"
-                            );
-                            return Ok::<(), EngineError>(());
-                        }
-
-                    tasks.push(PollTask {
-                        task_id: r.task_id,
-                        workflow_instance_id: r.workflow_instance_id,
-                        task_type: r.task_type,
-                        task_def_name: r.task_def_name,
-                        reference_task_name: r.reference_task_name,
-                        status: TaskStatus::InProgress,
-                        input_data: r.input_data,
-                        scheduled_time: Some(r.scheduled_time.timestamp_millis()),
-                        start_time: Some(now.timestamp_millis()),
-                        callback_after_seconds: r.callback_after_seconds,
-                        poll_count: r.poll_count + 1,
-                        retry_count: r.retry_count,
-                        priority: r.priority,
-                        env_vars: r.env_vars,
-                    });
-                } else {
-                    tracing::warn!(
-                        task_id = %task_id,
-                        queue = %queue_name,
-                        "Batch poll: dequeued task not found in DB; queue message discarded"
-                    );
-                }
-                Ok::<(), EngineError>(())
+    /// Marks dequeued tasks as started by this worker, with one write per shard.
+    /// Returns the tasks it got and the ids it could not try because of an error.
+    /// Tasks that are gone or no longer SCHEDULED are in neither list.
+    async fn claim_tasks(
+        &self,
+        task_ids: &[String],
+        worker_id: Option<&str>,
+    ) -> (Vec<PollTask>, Vec<String>) {
+        let mut failed = Vec::new();
+        let routing = match self.batch_get_task_routing(task_ids).await {
+            Ok(routing) => routing,
+            Err(e) => {
+                tracing::warn!(error = %e, "Batch poll: task routing lookup failed");
+                return (vec![], task_ids.to_vec());
             }
-            .await;
+        };
 
-            if let Err(e) = result {
-                // Re-enqueue on failure so the task is not lost from Kafka
-                tracing::warn!(task_id = %task_id, error = %e, "Re-enqueuing task after batch poll DB failure");
-                let _ = self.queue.enqueue(&queue_name, task_id).await;
+        let mut by_shard: HashMap<usize, Vec<String>> = HashMap::new();
+        for (task_id, workflow_id) in task_ids.iter().zip(routing) {
+            let workflow_id = match workflow_id {
+                Some(id) => Some(id),
+                None => match self.resolve_task_shard(task_id).await {
+                    Ok(found) => found.map(|(id, _)| id),
+                    Err(e) => {
+                        tracing::warn!(task_id = %task_id, error = %e, "Batch poll: no shard found");
+                        failed.push(task_id.clone());
+                        None
+                    }
+                },
+            };
+            if let Some(id) = workflow_id {
+                let shard = self.shards.shard_index(&id);
+                by_shard.entry(shard).or_default().push(task_id.clone());
             }
         }
-        // Sort by priority descending so higher priority tasks are returned first
-        tasks.sort_by(|a, b| b.priority.cmp(&a.priority));
-        Ok(tasks)
+
+        let now = Utc::now();
+        let claims = by_shard.into_iter().map(|(shard, ids)| async move {
+            // Locking in id order keeps overlapping batches from deadlocking.
+            let rows = sqlx::query_as::<_, TaskRow>(
+                "UPDATE task SET status = 'IN_PROGRESS', start_time = $2, update_time = $2, \
+                 poll_count = poll_count + 1, worker_id = $3 \
+                 WHERE task_id = ANY(ARRAY( \
+                     SELECT task_id FROM task WHERE task_id = ANY($1) AND status = 'SCHEDULED' \
+                     ORDER BY task_id FOR UPDATE)) \
+                 RETURNING *",
+            )
+            .bind(&ids)
+            .bind(now)
+            .bind(worker_id)
+            .fetch_all(&self.shards.all_shards()[shard])
+            .await;
+            (ids, rows)
+        });
+
+        let mut tasks = Vec::with_capacity(task_ids.len());
+        for (ids, rows) in join_all(claims).await {
+            match rows {
+                Ok(rows) => tasks.extend(rows.into_iter().map(|r| PollTask {
+                    task_id: r.task_id,
+                    workflow_instance_id: r.workflow_instance_id,
+                    task_type: r.task_type,
+                    task_def_name: r.task_def_name,
+                    reference_task_name: r.reference_task_name,
+                    status: TaskStatus::InProgress,
+                    input_data: r.input_data,
+                    scheduled_time: Some(r.scheduled_time.timestamp_millis()),
+                    start_time: Some(now.timestamp_millis()),
+                    callback_after_seconds: r.callback_after_seconds,
+                    poll_count: r.poll_count,
+                    retry_count: r.retry_count,
+                    priority: r.priority,
+                    worker_id: r.worker_id,
+                    env_vars: r.env_vars,
+                })),
+                Err(e) => {
+                    tracing::warn!(tasks = ids.len(), error = %e, "Batch poll: claim failed");
+                    failed.extend(ids);
+                }
+            }
+        }
+        (tasks, failed)
     }
 
     pub async fn get_task_logs(&self, task_id: &str) -> Result<Vec<TaskExecLog>, EngineError> {
@@ -395,16 +409,19 @@ impl WorkflowEngine {
         Err(EngineError::NotFound(format!("Task not found: {task_id}")))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_tasks(
         &self,
         workflow_id: Option<&str>,
         task_type: Option<&str>,
         status: Option<&str>,
         free_text: Option<&str>,
+        query: Option<&str>,
         start: i64,
         size: i64,
     ) -> Result<SearchResult<TaskSummary>, EngineError> {
         let mut where_clause = String::from(" WHERE 1=1");
+        where_clause.push_str(&search_query::task_conditions(query)?);
 
         if let Some(wid) = workflow_id {
             where_clause.push_str(&format!(
@@ -418,7 +435,7 @@ impl WorkflowEngine {
         if let Some(s) = status {
             where_clause.push_str(&format!(" AND status = '{}'", s.replace('\'', "")));
         }
-        if let Some(ft) = free_text {
+        if let Some(ft) = search_query::free_text(free_text) {
             let safe = ft.replace('\'', "");
             where_clause.push_str(&format!(
                 " AND (task_def_name ILIKE '%{safe}%' OR reference_task_name ILIKE '%{safe}%' OR task_id ILIKE '%{safe}%')"
@@ -445,14 +462,15 @@ impl WorkflowEngine {
             .read_shards()
             .iter()
             .map(|shard| {
+                // Safe as SQL: the conditions hold no unescaped quotes from outside
                 let cq = count_query.clone();
                 let dq = data_query.clone();
                 async move {
-                    let count: i64 = sqlx::query_scalar(&cq)
+                    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(cq))
                         .fetch_one(shard)
                         .await
                         .map_err(|e| EngineError::Database(e.to_string()))?;
-                    let rows = sqlx::query_as::<_, TaskSummaryRow>(&dq)
+                    let rows = sqlx::query_as::<_, TaskSummaryRow>(sqlx::AssertSqlSafe(dq))
                         .fetch_all(shard)
                         .await
                         .map_err(|e| EngineError::Database(e.to_string()))?;
@@ -471,7 +489,7 @@ impl WorkflowEngine {
         }
 
         // Sort merged results and apply pagination
-        all_results.sort_by(|a, b| b.scheduled_time.cmp(&a.scheduled_time));
+        all_results.sort_by_key(|t| std::cmp::Reverse(t.scheduled_time));
         let paged: Vec<TaskSummary> = all_results
             .into_iter()
             .skip(start as usize)
@@ -493,15 +511,18 @@ impl WorkflowEngine {
         start: i64,
         size: i64,
     ) -> Result<SearchResult<TaskSummary>, EngineError> {
-        let total: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM task{where_clause}"))
-            .fetch_one(db)
-            .await
-            .map_err(|e| EngineError::Database(e.to_string()))?;
+        // Safe as SQL: the conditions hold no unescaped quotes from outside
+        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) FROM task{where_clause}"
+        )))
+        .fetch_one(db)
+        .await
+        .map_err(|e| EngineError::Database(e.to_string()))?;
 
         let rows = sqlx::query_as::<_, TaskSummaryRow>(
-            &format!(
+            sqlx::AssertSqlSafe(format!(
                 "SELECT task_id, workflow_instance_id, task_type, task_def_name, reference_task_name, status, scheduled_time, start_time, end_time, update_time FROM task{where_clause} ORDER BY scheduled_time DESC LIMIT {size} OFFSET {start}"
-            ),
+            )),
         )
         .fetch_all(db)
         .await
@@ -540,6 +561,36 @@ impl WorkflowEngine {
             external_input_payload_storage_path: None,
             external_output_payload_storage_path: None,
         }
+    }
+
+    /// Reports a task's result, then polls for the worker's next task of the
+    /// same type. Nothing is polled when the reported task is not finished.
+    pub async fn update_task_and_poll(
+        &self,
+        update: &TaskUpdateRequest,
+    ) -> Result<Option<PollTask>, EngineError> {
+        // Read first: a finished task loses its routing entry.
+        let task = self.get_task(&update.task_id).await?;
+        self.update_task(update).await?;
+        if !super::is_task_terminal(&update.status) {
+            return Ok(None);
+        }
+        self.poll_task(
+            &task.task_def_name,
+            update.worker_id.as_deref(),
+            task.domain.as_deref(),
+        )
+        .await
+    }
+
+    /// Tasks by id, in the given order. Ids that no longer exist are left out.
+    pub async fn get_tasks(&self, task_ids: Vec<String>) -> Result<Vec<TaskResult>, EngineError> {
+        let found: Vec<_> = futures::stream::iter(task_ids)
+            .map(|id| async move { self.get_task(&id).await })
+            .buffered(16)
+            .collect()
+            .await;
+        super::skip_missing(found)
     }
 
     pub async fn get_queue_sizes(
@@ -584,7 +635,7 @@ impl WorkflowEngine {
         let now = Utc::now();
 
         let task_id: Option<String> = sqlx::query_scalar(
-            "SELECT task_id FROM task WHERE workflow_instance_id = $1 AND reference_task_name = $2 ORDER BY seq DESC LIMIT 1",
+            "SELECT task_id FROM task WHERE workflow_instance_id = $1 AND reference_task_name = $2 ORDER BY seq DESC, retry_count DESC LIMIT 1",
         )
         .bind(workflow_id)
         .bind(task_ref_name)
@@ -625,12 +676,8 @@ impl WorkflowEngine {
         {
             self.advance_workflow(workflow_id).await?;
         } else if super::is_task_failed(&parsed_status) {
-            let wf_status = if parsed_status == TaskStatus::TimedOut {
-                "TIMED_OUT"
-            } else {
-                "FAILED"
-            };
-            self.fail_workflow(workflow_id, None, wf_status).await?;
+            self.handle_task_failure(workflow_id, &task_id, &parsed_status, None)
+                .await?;
         }
 
         Ok(task_id)

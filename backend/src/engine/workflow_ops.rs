@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use chrono::Utc;
+use futures::StreamExt;
 use futures::future::join_all;
 use serde_json::Value;
 use uuid::Uuid;
@@ -8,6 +9,7 @@ use uuid::Uuid;
 use super::WorkflowEngine;
 use super::error::EngineError;
 use super::rows::{TaskRow, WorkflowRow, WorkflowSummaryRow};
+use super::search_query;
 use crate::models::*;
 
 /// Simple base64 encode (no padding, URL-safe).
@@ -86,7 +88,7 @@ impl WorkflowEngine {
         })?;
 
         let tasks = sqlx::query_as::<_, TaskRow>(
-            "SELECT * FROM task WHERE workflow_instance_id = $1 ORDER BY seq",
+            "SELECT * FROM task WHERE workflow_instance_id = $1 ORDER BY seq, retry_count",
         )
         .bind(workflow_id)
         .fetch_all(db)
@@ -223,7 +225,7 @@ impl WorkflowEngine {
         // Re-enqueue any SCHEDULED worker tasks that may have been orphaned
         let orphans: Vec<(String, String, Option<String>)> = sqlx::query_as(
             "SELECT task_id, task_def_name, domain FROM task \
-             WHERE workflow_instance_id = $1 AND status = 'SCHEDULED' \
+             WHERE workflow_instance_id = $1 AND status = 'SCHEDULED' AND enqueue_at IS NULL \
              AND task_type NOT IN ('FORK','FORK_JOIN','JOIN','DECISION','SWITCH','SUB_WORKFLOW','DO_WHILE','TERMINATE','SET_VARIABLE','WAIT','LAMBDA','INLINE','EVENT','DYNAMIC','DYNAMIC_FORK_JOIN','FORK_JOIN_DYNAMIC')",
         )
         .bind(workflow_id)
@@ -311,17 +313,21 @@ impl WorkflowEngine {
         Ok(new_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn search_workflows(
         &self,
         status: Option<&str>,
         name: Option<&str>,
         free_text: Option<&str>,
+        query: Option<&str>,
         start: i64,
         size: i64,
         tags: Option<&[String]>,
     ) -> Result<SearchResult<WorkflowSummary>, EngineError> {
-        self.search_workflows_with_cursor(status, name, free_text, start, size, tags, None, false)
-            .await
+        self.search_workflows_with_cursor(
+            status, name, free_text, query, start, size, tags, None, false,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -330,6 +336,7 @@ impl WorkflowEngine {
         status: Option<&str>,
         name: Option<&str>,
         free_text: Option<&str>,
+        query: Option<&str>,
         start: i64,
         size: i64,
         tags: Option<&[String]>,
@@ -337,6 +344,7 @@ impl WorkflowEngine {
         root_only: bool,
     ) -> Result<SearchResult<WorkflowSummary>, EngineError> {
         let mut where_clause = String::from(" WHERE 1=1");
+        where_clause.push_str(&search_query::workflow_conditions(query)?);
         if root_only {
             where_clause.push_str(" AND parent_workflow_id IS NULL");
         }
@@ -346,7 +354,7 @@ impl WorkflowEngine {
         if let Some(n) = name {
             where_clause.push_str(&format!(" AND workflow_name = '{}'", n.replace('\'', "")));
         }
-        if let Some(ft) = free_text {
+        if let Some(ft) = search_query::free_text(free_text) {
             let safe = ft.replace('\'', "");
             where_clause.push_str(&format!(
                 " AND (workflow_name ILIKE '%{safe}%' OR correlation_id ILIKE '%{safe}%' OR workflow_id ILIKE '%{safe}%')"
@@ -396,14 +404,15 @@ impl WorkflowEngine {
         let futs: Vec<_> = read_shards
             .iter()
             .map(|shard| {
+                // Safe as SQL: the conditions hold no unescaped quotes from outside
                 let cq = count_query.clone();
                 let dq = data_query.clone();
                 async move {
-                    let count: i64 = sqlx::query_scalar(&cq)
+                    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(cq))
                         .fetch_one(shard)
                         .await
                         .map_err(|e| EngineError::Database(e.to_string()))?;
-                    let rows = sqlx::query_as::<_, WorkflowSummaryRow>(&dq)
+                    let rows = sqlx::query_as::<_, WorkflowSummaryRow>(sqlx::AssertSqlSafe(dq))
                         .fetch_all(shard)
                         .await
                         .map_err(|e| EngineError::Database(e.to_string()))?;
@@ -508,7 +517,7 @@ impl WorkflowEngine {
         }
 
         // Sort by start_time desc and take top 100 across all shards
-        all_rows.sort_by(|a, b| b.1.cmp(&a.1));
+        all_rows.sort_by_key(|r| std::cmp::Reverse(r.1));
         all_rows.truncate(100);
 
         let total = all_rows.len() as i64;
@@ -707,6 +716,49 @@ impl WorkflowEngine {
         self.advance_workflow(workflow_id).await
     }
 
+    /// Workflows of one name with one of these correlation ids, newest first.
+    /// Finished ones are only included with `include_closed`.
+    pub async fn get_correlated_workflows(
+        &self,
+        name: &str,
+        correlation_ids: &[String],
+        include_closed: bool,
+        include_tasks: bool,
+    ) -> Result<Vec<Workflow>, EngineError> {
+        let futs = self.shards.read_shards().iter().map(|shard| {
+            sqlx::query_as::<_, (chrono::DateTime<Utc>, String)>(
+                "SELECT start_time, workflow_id FROM workflow \
+                 WHERE workflow_name = $1 AND correlation_id = ANY($2) \
+                 AND ($3 OR status IN ('RUNNING', 'PAUSED'))",
+            )
+            .bind(name)
+            .bind(correlation_ids)
+            .bind(include_closed)
+            .fetch_all(shard)
+        });
+        let mut found = Vec::new();
+        for rows in join_all(futs).await {
+            found.extend(rows.map_err(|e| EngineError::Database(e.to_string()))?);
+        }
+        found.sort_by(|a, b| b.cmp(a));
+        self.get_workflows(found.into_iter().map(|(_, id)| id).collect(), include_tasks)
+            .await
+    }
+
+    /// Workflows by id, in the given order. Ids that no longer exist are left out.
+    pub async fn get_workflows(
+        &self,
+        workflow_ids: Vec<String>,
+        include_tasks: bool,
+    ) -> Result<Vec<Workflow>, EngineError> {
+        let found: Vec<_> = futures::stream::iter(workflow_ids)
+            .map(|id| async move { self.get_workflow_status(&id, include_tasks).await })
+            .buffered(16)
+            .collect()
+            .await;
+        super::skip_missing(found)
+    }
+
     pub async fn get_running_workflows(
         &self,
         name: &str,
@@ -721,10 +773,10 @@ impl WorkflowEngine {
             base_query.push_str(&format!(" AND workflow_version = {v}"));
         }
         if let Some(st) = start_time {
-            base_query.push_str(&format!(" AND start_time >= to_timestamp({st})"));
+            base_query.push_str(&format!(" AND start_time >= to_timestamp({st} / 1000.0)"));
         }
         if let Some(et) = end_time {
-            base_query.push_str(&format!(" AND start_time <= to_timestamp({et})"));
+            base_query.push_str(&format!(" AND start_time <= to_timestamp({et} / 1000.0)"));
         }
         base_query.push_str(" ORDER BY start_time DESC");
 
@@ -733,9 +785,10 @@ impl WorkflowEngine {
             .read_shards()
             .iter()
             .map(|shard| {
+                // Safe as SQL: only whole numbers are put into the text
                 let q = base_query.clone();
                 async move {
-                    sqlx::query_scalar::<_, String>(&q)
+                    sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(q))
                         .bind(name)
                         .fetch_all(shard)
                         .await

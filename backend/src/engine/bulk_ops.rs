@@ -76,6 +76,35 @@ impl WorkflowEngine {
             .collect();
         Ok(collect_bulk_results(join_all(futs).await))
     }
+
+    /// Removes workflows, terminating them first when `terminate` is set.
+    pub async fn bulk_remove(
+        &self,
+        workflow_ids: &[String],
+        archive: bool,
+        terminate: bool,
+        reason: Option<&str>,
+    ) -> Result<BulkResponse, EngineError> {
+        let futs = workflow_ids.iter().map(|id| async move {
+            let removed = if terminate {
+                self.terminate_and_remove(id, reason, archive).await
+            } else {
+                self.delete_workflow(id, archive).await
+            };
+            (id.clone(), removed)
+        });
+        Ok(collect_bulk_results(join_all(futs).await))
+    }
+
+    pub async fn terminate_and_remove(
+        &self,
+        workflow_id: &str,
+        reason: Option<&str>,
+        archive: bool,
+    ) -> Result<(), EngineError> {
+        self.terminate_workflow(workflow_id, reason).await?;
+        self.delete_workflow(workflow_id, archive).await
+    }
 }
 
 fn collect_bulk_results(results: Vec<(String, Result<(), EngineError>)>) -> BulkResponse {

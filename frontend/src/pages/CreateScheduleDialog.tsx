@@ -26,7 +26,9 @@ export function CreateScheduleDialog({
   const t = useThemeText();
   const queryClient = useQueryClient();
   const [name, setName] = useState("");
+  const [kind, setKind] = useState<"cron" | "once">("cron");
   const [cronExpression, setCronExpression] = useState("");
+  const [runAt, setRunAt] = useState("");
   const [timezone, setTimezone] = useState("UTC");
   const [selectedName, setSelectedName] = useState("");
   const [selectedVersion, setSelectedVersion] = useState("");
@@ -106,17 +108,21 @@ export function CreateScheduleDialog({
   });
 
   const resetForm = () => {
-    setName(""); setCronExpression(""); setTimezone("UTC");
+    setName(""); setKind("cron"); setCronExpression(""); setRunAt(""); setTimezone("UTC");
     setSelectedName(""); setSelectedVersion(""); setInputJson("{}");
     setFieldValues({}); setInputMode("fields");
   };
 
+  const hasTime = kind === "cron" ? !!cronExpression.trim() : !!runAt;
+
   const handleSubmit = () => {
-    if (!name.trim() || !cronExpression.trim() || !selectedName.trim()) return;
+    if (!name.trim() || !hasTime || !selectedName.trim()) return;
     let parsedInput: unknown = {};
     try { parsedInput = getInputObject(); } catch { toast.error(t.toastInvalidJson); return; }
     createMut.mutate({
-      name: name.trim(), cronExpression: cronExpression.trim(), timezone,
+      name: name.trim(), timezone,
+      cronExpression: kind === "cron" ? cronExpression.trim() : "",
+      runAt: kind === "once" ? new Date(runAt).getTime() : null,
       workflowName: selectedName.trim(), workflowVersion: Number(selectedVersion) || 1,
       workflowInput: parsedInput, enabled: true,
     });
@@ -134,17 +140,35 @@ export function CreateScheduleDialog({
               <Label>{t.name}</Label>
               <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="daily-report" />
             </div>
-            <div className="grid grid-cols-2 gap-2">
+            <div className="space-y-2">
+              <Label>{t.scheduleWhen}</Label>
+              <Select value={kind} onValueChange={(v) => setKind(v as "cron" | "once")}>
+                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="cron">{t.scheduleRecurring}</SelectItem>
+                  <SelectItem value="once">{t.scheduleOnce}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          {kind === "cron" ? (
+            <div className="grid grid-cols-2 gap-4">
               <div className="space-y-2">
                 <Label>{t.cronExpression}</Label>
                 <Input value={cronExpression} onChange={(e) => setCronExpression(e.target.value)} placeholder="0 0 * * *" className="font-mono" />
               </div>
               <div className="space-y-2">
                 <Label>{t.timezoneLabel}</Label>
-                <Input value={timezone} onChange={(e) => setTimezone(e.target.value)} placeholder="UTC" />
+                <Input value={timezone} onChange={(e) => setTimezone(e.target.value)} placeholder="Europe/Belgrade" />
               </div>
             </div>
-          </div>
+          ) : (
+            <div className="space-y-2">
+              <Label htmlFor="schedule-run-at">{t.scheduleRunAt}</Label>
+              <Input id="schedule-run-at" type="datetime-local" value={runAt} onChange={(e) => setRunAt(e.target.value)} />
+            </div>
+          )}
 
           <div className="grid grid-cols-2 gap-4">
             <div className="space-y-2">
@@ -208,7 +232,7 @@ export function CreateScheduleDialog({
         </div>
         <div className="flex justify-end gap-2">
           <Button variant="outline" onClick={() => { resetForm(); onOpenChange(false); }}>{t.cancel}</Button>
-          <Button onClick={handleSubmit} disabled={createMut.isPending || !name.trim() || !cronExpression.trim() || !selectedName.trim()}>
+          <Button onClick={handleSubmit} disabled={createMut.isPending || !name.trim() || !hasTime || !selectedName.trim()}>
             {createMut.isPending ? t.creating : t.createSchedule}
           </Button>
         </div>

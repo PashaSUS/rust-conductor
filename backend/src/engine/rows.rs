@@ -61,6 +61,8 @@ pub(crate) struct TaskRow {
     pub priority: i32,
     pub env_vars: Option<Value>,
     pub domain: Option<String>,
+    pub retried: bool,
+    pub retried_task_id: Option<String>,
 }
 
 impl From<TaskRow> for TaskResult {
@@ -90,8 +92,8 @@ impl From<TaskRow> for TaskResult {
             external_output_payload_storage_path: None,
             correlation_id: None,
             start_delay_in_seconds: None,
-            retried_task_id: None,
-            retried: false,
+            retried_task_id: r.retried_task_id,
+            retried: r.retried,
             executed: false,
             callback_from_worker: true,
             response_timeout_seconds: None,

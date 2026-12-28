@@ -19,6 +19,8 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   if (res.status === 204) return undefined as T;
   const text = await res.text();
   if (!text) return undefined as T;
+  // Ids come back as plain text
+  if (!res.headers.get("Content-Type")?.includes("json")) return text as T;
   return JSON.parse(text) as T;
 }
 
@@ -31,7 +33,7 @@ export const metadataApi = {
     request<WorkflowDef>(`/metadata/workflow/${encodeURIComponent(name)}${version ? `?version=${version}` : ""}`),
 
   registerWorkflowDef: (def: WorkflowDef) =>
-    request<void>("/metadata/workflow", { method: "POST", body: JSON.stringify(def) }),
+    request<void>("/metadata/workflow?overwrite=true", { method: "POST", body: JSON.stringify(def) }),
 
   deleteWorkflowDef: (name: string, version: number) =>
     request<void>(`/metadata/workflow/${encodeURIComponent(name)}/${version}`, { method: "DELETE" }),
@@ -162,8 +164,12 @@ export const healthApi = {
 export interface ScheduledWorkflow {
   scheduleId: string;
   name: string;
+  /** Recurring schedules; empty when runAt is set. */
   cronExpression: string;
+  /** One-time schedules, epoch milliseconds. */
+  runAt?: number | null;
   timezone: string;
+  misfireGraceSeconds?: number | null;
   workflowName: string;
   workflowVersion: number;
   workflowInput: unknown;

@@ -99,7 +99,7 @@ export function DiagramTab({ wfDef, tasks, selectedTask, onSelectTask, onNavigat
                 definitionTasks={wfDef.tasks}
                 runtimeTasks={tasks}
                 onTaskClick={(refName) => {
-                  const task = tasks.find((t2) => t2.referenceTaskName === refName);
+                  const task = tasks.filter((t2) => t2.referenceTaskName === refName).pop();
                   onSelectTask(task ?? null);
                 }}
               />

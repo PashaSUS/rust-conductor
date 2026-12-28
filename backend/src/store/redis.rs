@@ -1,4 +1,4 @@
-use deadpool_redis::{Config, Pool, Runtime};
+use deadpool_redis::{Config, Hook, Pool, Runtime};
 use rand::seq::IndexedRandom;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -7,6 +7,10 @@ use std::time::Duration;
 
 pub type RedisPool = Pool;
 
+/// How long to wait for Redis to answer a command. The client's own default of
+/// 500 ms is short enough to give up on commands a busy Redis still carries out.
+pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// A sharded Redis pool. Each pool is a deadpool_redis::Pool.
 #[derive(Clone)]
 pub struct ShardedRedis {
@@ -14,8 +18,25 @@ pub struct ShardedRedis {
 }
 
 impl ShardedRedis {
-    /// Create a sharded Redis pool from a comma-separated list of URLs (async)
+    /// Connections for ordinary commands. Each is held for one short command, so
+    /// a few serve many requests. A large pool only lets a burst of requests open
+    /// hundreds of connections at once, and with several backends those time out.
     pub async fn new_async(redis_urls: &[String]) -> anyhow::Result<ShardedRedis> {
+        Self::connect(redis_urls, "REDIS_POOL_MAX_SIZE", 64).await
+    }
+
+    /// Connections for polls, which each hold one while they wait for a task.
+    /// They are separate so waiting polls cannot keep other commands waiting.
+    #[cfg(not(feature = "kafka"))]
+    pub async fn for_polls(redis_urls: &[String]) -> anyhow::Result<ShardedRedis> {
+        Self::connect(redis_urls, "REDIS_POLL_POOL_MAX_SIZE", 512).await
+    }
+
+    async fn connect(
+        redis_urls: &[String],
+        max_size_var: &str,
+        default_max_size: usize,
+    ) -> anyhow::Result<ShardedRedis> {
         assert!(!redis_urls.is_empty(), "At least one Redis URL required");
 
         tracing::info!(
@@ -27,12 +48,10 @@ impl ShardedRedis {
         let mut pools: Vec<RedisPool> = Vec::with_capacity(redis_urls.len());
 
         // Allow operators to scale the per-shard Redis pool with workload.
-        // Defaults are tuned for high-concurrency stress tests (1k+ workers)
-        // where multiple Redis ops happen per workflow advance.
-        let max_size: usize = std::env::var("REDIS_POOL_MAX_SIZE")
+        let max_size: usize = std::env::var(max_size_var)
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(512);
+            .unwrap_or(default_max_size);
         let wait_secs: u64 = std::env::var("REDIS_POOL_WAIT_SECS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -51,7 +70,14 @@ impl ShardedRedis {
             });
 
             // Create the async pool
-            let pool: RedisPool = cfg.create_pool(Some(Runtime::Tokio1))?;
+            let pool: RedisPool = cfg
+                .builder()?
+                .runtime(Runtime::Tokio1)
+                .post_create(Hook::sync_fn(|conn, _| {
+                    conn.set_response_timeout(RESPONSE_TIMEOUT);
+                    Ok(())
+                }))
+                .build()?;
 
             // Optional: test connection immediately
             let mut conn: deadpool_redis::Connection = pool.get().await?;

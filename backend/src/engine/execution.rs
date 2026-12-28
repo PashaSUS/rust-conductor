@@ -8,7 +8,20 @@ use crate::models::*;
 
 impl WorkflowEngine {
     pub async fn start_workflow(&self, req: &StartWorkflowRequest) -> Result<String, EngineError> {
-        let mut def = self.get_workflow_def(&req.name, Some(req.version)).await?;
+        self.start_workflow_with_id(req, Uuid::new_v4().to_string())
+            .await
+    }
+
+    /// Start a workflow under a caller-chosen id. If that id already exists the
+    /// call is a no-op, so a caller that derives the id can retry safely.
+    pub(crate) async fn start_workflow_with_id(
+        &self,
+        req: &StartWorkflowRequest,
+        workflow_id: String,
+    ) -> Result<String, EngineError> {
+        let wanted = (req.version > 0).then_some(req.version);
+        let mut def = self.get_workflow_def(&req.name, wanted).await?;
+        let version = def.version;
 
         // 108. Resolve workflow inheritance before scheduling
         if def.base_workflow.is_some() {
@@ -24,7 +37,6 @@ impl WorkflowEngine {
         let effective_input =
             apply_input_parameter_definitions(&def.input_parameter_definitions, &req.input)?;
 
-        let workflow_id = Uuid::new_v4().to_string();
         let now = Utc::now();
         let db = self.shards.shard_for(&workflow_id);
 
@@ -33,13 +45,14 @@ impl WorkflowEngine {
             .sla_deadline_seconds
             .map(|secs| now + chrono::Duration::seconds(secs));
 
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO workflow (workflow_id, workflow_name, workflow_version, status, input, correlation_id, start_time, update_time, priority, workflow_def, tags, sla_deadline, parent_workflow_id, parent_workflow_task_id, task_to_domain)
-             VALUES ($1, $2, $3, 'RUNNING', $4, $5, $6, $6, $7, $8, $9, $10, $11, $12, $13)",
+             VALUES ($1, $2, $3, 'RUNNING', $4, $5, $6, $6, $7, $8, $9, $10, $11, $12, $13)
+             ON CONFLICT (workflow_id) DO NOTHING",
         )
         .bind(&workflow_id)
         .bind(&req.name)
-        .bind(req.version)
+        .bind(version)
         .bind(&effective_input)
         .bind(&req.correlation_id)
         .bind(now)
@@ -56,6 +69,10 @@ impl WorkflowEngine {
             tracing::error!(workflow_id = %workflow_id, name = %req.name, error = %e, "Failed to INSERT workflow row");
             EngineError::Database(e.to_string())
         })?;
+        if inserted.rows_affected() == 0 {
+            tracing::info!(workflow_id = %workflow_id, "Workflow already started");
+            return Ok(workflow_id);
+        }
 
         crate::metrics::record_workflow_started();
 
@@ -71,6 +88,13 @@ impl WorkflowEngine {
             .execute(db)
             .await;
             return Err(e);
+        }
+
+        // System tasks may already be done, and no worker will report them.
+        if def.tasks.first().is_some_and(may_finish_at_once)
+            && let Err(e) = Box::pin(self.advance_workflow(&workflow_id)).await
+        {
+            tracing::error!(workflow_id = %workflow_id, error = %e, "Failed to advance a new workflow, leaving it to the sweeper");
         }
 
         tracing::info!(workflow_id = %workflow_id, name = %req.name, "Workflow started");
@@ -124,8 +148,10 @@ impl WorkflowEngine {
                     .await?;
             }
             "HTTP" => {
-                self.handle_http_task(workflow_id, task_def, input, start_seq)
+                let task_id = self
+                    .handle_http_task(workflow_id, task_def, input, start_seq)
                     .await?;
+                self.retry_failed_task(workflow_id, &task_id).await?;
             }
             "WAIT" => {
                 self.handle_wait_task(workflow_id, task_def, input, start_seq)
@@ -176,6 +202,22 @@ impl WorkflowEngine {
         }
 
         Ok(())
+    }
+}
+
+/// Whether scheduling `task` can leave the workflow ready for its next step
+/// without anything reporting back: the engine must then advance it again.
+pub(crate) fn may_finish_at_once(task: &WorkflowTask) -> bool {
+    match task.task_type.as_str() {
+        "FORK_JOIN" | "FORK" => task
+            .fork_tasks
+            .iter()
+            .any(|branch| branch.first().is_none_or(may_finish_at_once)),
+        "DO_WHILE" => task.loop_over.first().is_none_or(may_finish_at_once),
+        "JOIN" | "DECISION" | "SWITCH" | "TERMINATE" | "SET_VARIABLE" | "HTTP" | "EVENT"
+        | "LAMBDA" | "INLINE" | "MAP" | "DYNAMIC_FORK_JOIN" | "FORK_JOIN_DYNAMIC" => true,
+        // Workers, signals and child workflows advance the workflow themselves.
+        _ => false,
     }
 }
 

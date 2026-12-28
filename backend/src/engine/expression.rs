@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::models::WorkflowTask;
 use crate::models::common::{CompareOp, ConditionNode};
 
 // ── Template expression resolution ──────────────────────────────────────────
@@ -21,42 +22,72 @@ pub(crate) fn resolve_value(
     task_outputs: &HashMap<String, Value>,
     workflow_id: &str,
 ) -> Value {
-    match val {
-        Value::String(s) => resolve_string_value(s, workflow_input, task_outputs, workflow_id),
-        Value::Object(map) => {
-            let resolved: serde_json::Map<String, Value> = map
-                .iter()
-                .map(|(k, v)| {
-                    (
-                        k.clone(),
-                        resolve_value(v, workflow_input, task_outputs, workflow_id),
-                    )
-                })
-                .collect();
-            Value::Object(resolved)
-        }
-        Value::Array(arr) => Value::Array(
-            arr.iter()
-                .map(|v| resolve_value(v, workflow_input, task_outputs, workflow_id))
-                .collect(),
-        ),
-        other => other.clone(),
-    }
+    substitute(val, &|expr| {
+        resolve_expression(expr, workflow_input, task_outputs, workflow_id)
+    })
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_string_value(
     s: &str,
     workflow_input: &Value,
     task_outputs: &HashMap<String, Value>,
     workflow_id: &str,
 ) -> Value {
+    substitute_string(s, &|expr| {
+        resolve_expression(expr, workflow_input, task_outputs, workflow_id)
+    })
+}
+
+/// Evaluate a workflow definition's `outputParameters`. `context` maps
+/// "workflow" and every task reference name to the fields expressions can read.
+///
+/// As in Conductor, an expression that matches nothing (such as a task in a
+/// branch that did not run) becomes `null` (the text "null" inside a longer string).
+pub(crate) fn resolve_output_parameters(
+    output_parameters: &HashMap<String, Value>,
+    context: &Value,
+) -> Value {
+    let resolve = |val: &Value| {
+        substitute(val, &|expr| {
+            let path: Vec<&str> = expr.trim().split('.').collect();
+            let found = navigate_json(context, &path);
+            if found.is_none() {
+                tracing::warn!(expression = %expr, "Workflow output expression matched nothing, using null");
+            }
+            Some(found.unwrap_or(Value::Null))
+        })
+    };
+    Value::Object(
+        output_parameters
+            .iter()
+            .map(|(name, val)| (name.clone(), resolve(val)))
+            .collect(),
+    )
+}
+
+/// Replace every `${...}` in `val` with what `lookup` returns for it. An
+/// expression for which it returns `None` is left as written.
+fn substitute(val: &Value, lookup: &dyn Fn(&str) -> Option<Value>) -> Value {
+    match val {
+        Value::String(s) => substitute_string(s, lookup),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), substitute(v, lookup)))
+                .collect(),
+        ),
+        Value::Array(arr) => Value::Array(arr.iter().map(|v| substitute(v, lookup)).collect()),
+        other => other.clone(),
+    }
+}
+
+fn substitute_string(s: &str, lookup: &dyn Fn(&str) -> Option<Value>) -> Value {
     // If the entire string is a single ${...} expression, preserve the resolved type
     let trimmed = s.trim();
     if trimmed.starts_with("${") && trimmed.ends_with('}') {
         let inner = &trimmed[2..trimmed.len() - 1];
         if !inner.contains("${")
-            && let Some(resolved) =
-                resolve_expression(inner, workflow_input, task_outputs, workflow_id)
+            && let Some(resolved) = lookup(inner)
         {
             return resolved;
         }
@@ -75,7 +106,7 @@ pub(crate) fn resolve_string_value(
         let after = &remaining[start + 2..];
         if let Some(end) = after.find('}') {
             let expr = &after[..end];
-            match resolve_expression(expr, workflow_input, task_outputs, workflow_id) {
+            match lookup(expr) {
                 Some(Value::String(v)) => result.push_str(&v),
                 Some(Value::Null) => result.push_str("null"),
                 Some(v) => result.push_str(&v.to_string()),
@@ -147,6 +178,95 @@ fn navigate_json_segment<'a>(val: &'a Value, segment: &str) -> Option<&'a Value>
         Value::Array(items) => segment.parse::<usize>().ok().and_then(|idx| items.get(idx)),
         _ => None,
     }
+}
+
+// ── DO_WHILE iterations ─────────────────────────────────────────────────────
+
+/// The body of `loop_task` as it runs in one iteration. Every reference name in
+/// it gets the suffix `__<iteration>`, as in Conductor.
+pub(crate) fn loop_body(loop_task: &WorkflowTask, iteration: usize) -> Vec<WorkflowTask> {
+    fn rename(tasks: &mut [WorkflowTask], suffix: &str) {
+        for task in tasks {
+            task.task_reference_name.push_str(suffix);
+            task.join_on.iter_mut().for_each(|r| r.push_str(suffix));
+            rename(&mut task.loop_over, suffix);
+            rename(&mut task.default_case, suffix);
+            task.fork_tasks
+                .iter_mut()
+                .chain(task.decision_cases.values_mut())
+                .for_each(|branch| rename(branch, suffix));
+        }
+    }
+    let mut body = loop_task.loop_over.clone();
+    rename(&mut body, &format!("__{iteration}"));
+    body
+}
+
+/// The iteration a DO_WHILE task is in, as recorded in its output.
+pub(crate) fn loop_iteration(output: &Value) -> usize {
+    output
+        .get("iteration")
+        .and_then(Value::as_u64)
+        .map_or(1, |i| i.max(1) as usize)
+}
+
+/// `reference_name` as written in the definition's loop body, without the
+/// suffix of the innermost loop, or `None` when it has none.
+pub(crate) fn strip_iteration(reference_name: &str) -> Option<&str> {
+    let (base, iteration) = reference_name.rsplit_once("__")?;
+    (!base.is_empty() && !iteration.is_empty() && iteration.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(base)
+}
+
+/// Definitions refer to loop body tasks without a suffix, meaning the latest
+/// iteration. Adds those names, unless a task already has the name itself.
+pub(crate) fn add_loop_aliases(tasks: &mut serde_json::Map<String, Value>) {
+    let iterations = |name: &str| -> Vec<u64> {
+        let mut found = Vec::new();
+        let mut rest = name;
+        while let Some(base) = strip_iteration(rest) {
+            found.push(rest[base.len() + 2..].parse().unwrap_or(u64::MAX));
+            rest = base;
+        }
+        found.reverse();
+        found
+    };
+    let mut latest: HashMap<String, (Vec<u64>, String)> = HashMap::new();
+    for name in tasks.keys() {
+        let order = iterations(name);
+        let mut base = name.as_str();
+        while let Some(shorter) = strip_iteration(base) {
+            base = shorter;
+            if tasks.contains_key(base) {
+                continue;
+            }
+            let newest = latest
+                .entry(base.to_string())
+                .or_insert_with(|| (order.clone(), name.clone()));
+            if order > newest.0 {
+                *newest = (order.clone(), name.clone());
+            }
+        }
+    }
+    for (alias, (_, name)) in latest {
+        let value = tasks[&name].clone();
+        tasks.insert(alias, value);
+    }
+}
+
+/// Whether a loop condition uses this engine's own short forms, which
+/// [`evaluate_loop_condition`] handles: a literal, `iteration < N`, or a single
+/// word meaning "the last task's `shouldContinue` or `result`". Anything else is
+/// JavaScript.
+pub(crate) fn is_simple_loop_condition(condition: &str) -> bool {
+    let condition = condition.trim();
+    let is_word = |s: &str| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    is_word(condition)
+        || condition
+            .strip_prefix("iteration")
+            .map(str::trim)
+            .and_then(|rest| rest.strip_prefix("<=").or_else(|| rest.strip_prefix('<')))
+            .is_some_and(|n| n.trim().parse::<usize>().is_ok())
 }
 
 // ── Loop condition evaluation ───────────────────────────────────────────────

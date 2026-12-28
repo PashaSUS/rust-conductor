@@ -278,13 +278,8 @@ fn is_rate_limit_exempt(path: &str) -> bool {
 
     // Workflow status / stats polling — high volume from workers and UI.
     let workflow_status_suffixes = ["/stats", "/status"];
-    if (path.starts_with("/api/workflow") || path.starts_with("/workflow"))
+    (path.starts_with("/api/workflow") || path.starts_with("/workflow"))
         && workflow_status_suffixes.iter().any(|s| path.ends_with(s))
-    {
-        return true;
-    }
-
-    false
 }
 
 #[cfg(test)]

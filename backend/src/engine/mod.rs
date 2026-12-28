@@ -7,8 +7,11 @@ mod events;
 mod execution;
 pub(crate) mod expression;
 mod metadata;
+mod retry;
 mod rows;
 mod scheduler;
+mod script;
+mod search_query;
 pub mod shard;
 mod sweeper;
 pub(crate) mod system_tasks;
@@ -282,7 +285,6 @@ impl WorkflowEngine {
     // ── Redis pipeline batching for bulk routing lookups ──────────────
 
     /// Batch lookup multiple task_ids → workflow_instance_ids via Redis pipeline.
-    #[allow(dead_code)]
     pub(crate) async fn batch_get_task_routing(
         &self,
         task_ids: &[String],
@@ -471,4 +473,12 @@ impl WorkflowEngine {
             cache.pop(&name.to_string());
         }
     }
+}
+
+/// Drops the items that were not found; any other error is returned.
+fn skip_missing<T>(items: Vec<Result<T, EngineError>>) -> Result<Vec<T>, EngineError> {
+    items
+        .into_iter()
+        .filter(|item| !matches!(item, Err(EngineError::NotFound(_))))
+        .collect()
 }

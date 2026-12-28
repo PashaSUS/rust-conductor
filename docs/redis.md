@@ -79,7 +79,7 @@ Redis supports multiple instances via hash-based deterministic routing. Given a 
 hash(key) % num_redis_shards → redis pool index
 ```
 
-Each shard gets a `deadpool-redis` connection pool with up to 128 connections.
+Each shard gets a `deadpool-redis` connection pool with up to 64 connections. When Redis is also the task queue, polls use a second pool with up to 512, because each poll holds a connection while it waits for a task. Both limits are per backend.
 
 **Why shard Redis?** A single Redis instance can be a bottleneck when thousands of workers are polling simultaneously. Sharding spreads the load across multiple instances.
 
@@ -90,6 +90,9 @@ Each shard gets a `deadpool-redis` connection pool with up to 128 connections.
 | Environment Variable | Default | Description |
 |---------------------|---------|-------------|
 | `REDIS_URLS` | `redis://127.0.0.1:6379` | Comma-separated Redis URLs |
+| `REDIS_POOL_MAX_SIZE` | `64` | Connections per Redis shard for commands |
+| `REDIS_POLL_POOL_MAX_SIZE` | `512` | Connections per Redis shard for polls (Redis Streams queue only) |
+| `REDIS_POOL_WAIT_SECS` | `15` | How long to wait for a free connection |
 
 Multiple URLs enable sharding:
 ```bash

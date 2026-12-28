@@ -1,3 +1,4 @@
+use chrono::Utc;
 use serde_json::Value;
 
 use super::WorkflowEngine;
@@ -30,6 +31,54 @@ impl WorkflowEngine {
         })?;
         self.cache_put_workflow_def(def);
         Ok(def.clone())
+    }
+
+    /// Registers a definition unless its name and version are taken.
+    pub async fn create_workflow_def(&self, def: &WorkflowDef) -> Result<WorkflowDef, EngineError> {
+        let json = serde_json::to_value(def).map_err(|e| EngineError::Serde(e.to_string()))?;
+        let created = sqlx::query(
+            "INSERT INTO workflow_def (name, version, definition) VALUES ($1, $2, $3)
+             ON CONFLICT (name, version) DO NOTHING",
+        )
+        .bind(&def.name)
+        .bind(def.version)
+        .bind(&json)
+        .execute(self.shards.primary())
+        .await
+        .map_err(|e| EngineError::Database(e.to_string()))?;
+        if created.rows_affected() == 0 {
+            return Err(EngineError::InvalidState(format!(
+                "Workflow with {}.{} already exists!",
+                def.name, def.version
+            )));
+        }
+        self.cache_put_workflow_def(def);
+        Ok(def.clone())
+    }
+
+    /// Names, versions and times of all definitions, or of one name.
+    pub async fn workflow_def_summaries(
+        &self,
+        name: Option<&str>,
+    ) -> Result<Vec<WorkflowDefSummary>, EngineError> {
+        let rows: Vec<(String, i32, chrono::DateTime<Utc>, chrono::DateTime<Utc>)> =
+            sqlx::query_as(
+                "SELECT name, version, created_on, updated_on FROM workflow_def \
+                 WHERE $1::text IS NULL OR name = $1 ORDER BY name, version",
+            )
+            .bind(name)
+            .fetch_all(self.shards.read_primary())
+            .await
+            .map_err(|e| EngineError::Database(e.to_string()))?;
+        Ok(rows
+            .into_iter()
+            .map(|(name, version, created, updated)| WorkflowDefSummary {
+                name,
+                version,
+                create_time: created.timestamp_millis(),
+                update_time: updated.timestamp_millis(),
+            })
+            .collect())
     }
 
     pub async fn get_workflow_def(

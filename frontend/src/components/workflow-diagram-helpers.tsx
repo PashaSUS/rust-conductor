@@ -209,8 +209,10 @@ export function buildGraph(
         let branchX = startX - ((cases.length - 1) * X_SPACING) / 2;
         let branchMaxY = y + Y_SPACING;
 
-        for (const [, caseTasks] of cases) {
+        for (const [caseName, caseTasks] of cases) {
+          const firstEdge = edges.length;
           const result = layoutTasks(caseTasks, [decId], branchX, y + Y_SPACING);
+          if (caseTasks.length) edges[firstEdge].label = caseName;
           branchTerminals.push(...result.terminalIds);
           branchMaxY = Math.max(branchMaxY, result.maxY);
           maxX = Math.max(maxX, result.maxX);

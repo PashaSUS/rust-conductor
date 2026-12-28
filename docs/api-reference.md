@@ -12,7 +12,11 @@ The core Conductor-compatible REST API.
 | `GET` | `/api/metadata/workflow` | List all workflow definitions |
 | `GET` | `/api/metadata/workflow/{name}` | Get latest version of a workflow definition |
 | `GET` | `/api/metadata/workflow/{name}/{version}` | Get specific version |
-| `POST` | `/api/metadata/workflow` | Create/register a workflow definition |
+| `GET` | `/api/metadata/workflow/names` | List workflow names |
+| `GET` | `/api/metadata/workflow/names-and-versions` | List names with their versions |
+| `GET` | `/api/metadata/workflow/latest-versions` | List the latest version of every definition |
+| `GET` | `/api/metadata/workflow/{name}/versions` | List the versions of a workflow |
+| `POST` | `/api/metadata/workflow` | Create a workflow definition; 409 if it exists, unless `overwrite=true` |
 | `PUT` | `/api/metadata/workflow` | Update a workflow definition |
 | `DELETE` | `/api/metadata/workflow/{name}/{version}` | Delete a workflow definition version |
 | `POST` | `/api/metadata/workflow/validate` | Validate a workflow definition graph (109) |
@@ -28,9 +32,16 @@ The core Conductor-compatible REST API.
 ### Workflow Execution
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/api/workflow` | Start a workflow |
-| `GET` | `/api/workflow/{workflowId}` | Get workflow execution status |
-| `GET` | `/api/workflow/search` | Search workflow executions |
+| `POST` | `/api/workflow` | Start a workflow; the latest version when none is given. Returns the id as plain text |
+| `GET` | `/api/workflow/{workflowId}` | Get workflow execution status; `includeTasks=false` leaves out the tasks |
+| `GET` | `/api/workflow/{workflowId}/tasks` | Page through the tasks, optionally by `status` |
+| `GET` | `/api/workflow/search`, `/search-v2` | Search workflow executions, as summaries or whole workflows |
+| `GET` | `/api/workflow/{name}/correlated/{correlationId}` | Find workflows by correlation id |
+| `POST` | `/api/workflow/{name}/correlated` | The same for a list of correlation ids |
+| `POST` | `/api/workflow/bulk/search` | Get workflows by id |
+| `DELETE` | `/api/workflow/bulk/remove`, `/bulk/terminate-remove` | Remove workflows |
+| `DELETE` | `/api/workflow/{workflowId}/terminate-remove` | Terminate and remove a workflow |
+| `PUT` | `/api/workflow/decide/{workflowId}` | Evaluate a workflow now |
 | `POST` | `/api/workflow/{workflowId}/pause` | Pause a running workflow |
 | `POST` | `/api/workflow/{workflowId}/resume` | Resume a paused workflow |
 | `POST` | `/api/workflow/{workflowId}/restart` | Restart a failed workflow |
@@ -41,6 +52,17 @@ The core Conductor-compatible REST API.
 | `POST` | `/api/workflow/{workflowId}/checkpoint` | Create a workflow checkpoint/snapshot (105) |
 | `GET` | `/api/workflow/{workflowId}/checkpoints` | List checkpoints for a workflow (105) |
 | `POST` | `/api/workflow/{workflowId}/restore/{checkpointId}` | Restore workflow from checkpoint (105) |
+
+#### Search Expressions
+
+`query` takes conditions joined by `AND`: `workflowType IN (a,b) AND status = FAILED AND startTime > 1700000000000`.
+Operators are `=`, `<`, `>` and `IN`; `*` is a wildcard after `=`; times are epoch milliseconds. An unknown
+field is a 400. `sort` is ignored: results are always newest first.
+
+- Workflows: `workflowId`, `workflowType`, `version`, `status`, `correlationId`, `parentWorkflowId`, `startTime`,
+  `endTime`, `updateTime`
+- Tasks: `taskId`, `taskType`, `taskDefName`, `referenceTaskName`, `workflowId`, `workflowType`, `status`,
+  `scheduledTime`, `startTime`, `endTime`, `updateTime`
 
 #### Advanced Endpoint Details
 
@@ -63,11 +85,16 @@ The core Conductor-compatible REST API.
 |--------|------|-------------|
 | `GET` | `/api/tasks/poll/{taskType}` | Poll for a task |
 | `GET` | `/api/tasks/poll/batch/{taskType}` | Batch poll for tasks |
-| `POST` | `/api/tasks` | Update task status |
+| `POST` | `/api/tasks` | Update task status. Returns the id as plain text |
+| `POST` | `/api/tasks/update-v2` | Update a task and get the next one of the same type |
+| `GET` | `/api/tasks/search`, `/search-v2` | Search tasks, as summaries or whole tasks |
 | `POST` | `/api/tasks/{taskId}/ack` | Acknowledge a task |
-| `GET` | `/api/tasks/queue/sizes` | Get task queue sizes |
+| `GET` | `/api/tasks/queue/sizes` | Get task queue sizes, optionally by `taskType` |
+| `GET` | `/api/tasks/queue/size` | Get the size of one queue |
+| `POST` | `/api/tasks/queue/requeue/{taskType}` | Requeue waiting tasks |
 | `GET` | `/api/tasks/{taskId}` | Get task details |
 | `GET` | `/api/tasks/{taskId}/log` | Get task execution logs |
+| `POST` | `/api/tasks/{taskId}/log` | Add a log line; the body is the line |
 | `POST` | `/api/tasks/{taskId}/heartbeat` | Send task heartbeat (110) |
 
 ### Events
@@ -92,6 +119,25 @@ The core Conductor-compatible REST API.
 | `DELETE` | `/api/schedule/{scheduleId}` | Delete a schedule |
 | `PUT` | `/api/schedule/{scheduleId}/enable` | Enable a schedule |
 | `PUT` | `/api/schedule/{scheduleId}/disable` | Disable a schedule |
+
+A schedule has either `cronExpression` (recurring) or `runAt` (one time, epoch milliseconds):
+
+```json
+{ "scheduleId": "nightly-report", "name": "Nightly report", "cronExpression": "0 2 * * *",
+  "timezone": "Europe/Belgrade", "workflowName": "report", "workflowInput": {} }
+{ "scheduleId": "launch-drop", "name": "Launch drop", "runAt": 1798761600000,
+  "misfireGraceSeconds": 3600, "workflowName": "drop", "workflowInput": {} }
+```
+
+- Cron is standard 5-field syntax evaluated in `timezone` (IANA name), including DST changes.
+- Each occurrence starts at most one workflow, even with several backend replicas or a crash mid-start.
+  The workflow id is derived from the schedule id and the occurrence time.
+- Missed cron occurrences collapse into one late run. `misfireGraceSeconds` skips runs later than that.
+- A failed start is retried every minute: a one-time schedule until it succeeds or its grace runs out,
+  a cron schedule until its next occurrence. The reason is in `lastError`.
+- A one-time schedule disables itself after running. Posting it again with the same `scheduleId` and
+  `runAt` does not run it twice; a new `runAt` re-arms it.
+- Object inputs receive `_schedule: { scheduleId, scheduledTime }`.
 
 ## REST API V2 (feature: `api-v2`)
 

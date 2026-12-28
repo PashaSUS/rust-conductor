@@ -81,7 +81,7 @@ export default function Schedules() {
               <TableHeader>
                 <TableRow>
                   <TableHead>{t.name}</TableHead>
-                  <TableHead>{t.cronExpression}</TableHead>
+                  <TableHead>{t.scheduleWhen}</TableHead>
                   <TableHead>{t.timezoneLabel}</TableHead>
                   <TableHead>{t.workflow}</TableHead>
                   <TableHead>{t.status}</TableHead>
@@ -95,8 +95,10 @@ export default function Schedules() {
                 {pagedSchedules.map((s) => (
                   <TableRow key={s.scheduleId}>
                     <TableCell className="font-medium">{s.name}</TableCell>
-                    <TableCell className="font-mono text-xs">{s.cronExpression}</TableCell>
-                    <TableCell className="text-xs">{s.timezone}</TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {s.runAt ? new Date(s.runAt).toLocaleString() : s.cronExpression}
+                    </TableCell>
+                    <TableCell className="text-xs">{s.runAt ? "—" : s.timezone}</TableCell>
                     <TableCell>
                       <span className="text-sm">{s.workflowName}</span>
                       <span className="text-xs text-muted-foreground ml-1">v{s.workflowVersion}</span>

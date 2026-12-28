@@ -85,6 +85,22 @@ Creates a new execution of the same workflow definition with the same input. The
 
 For FAILED workflows: resets the failed task to SCHEDULED and re-triggers advancement. Already-completed tasks are not re-executed.
 
+### Workflow Output
+
+When a workflow completes, its output is the definition's `outputParameters` with every expression
+evaluated. Without `outputParameters`, it is the output of the last task. A `SUB_WORKFLOW` task gets
+the child's output, so `${sub.output.x}` in the parent reads what the child declares.
+
+| Expression | Value |
+|------------|-------|
+| `${workflow.input.x}`, `${workflow.variables.x}` | Workflow input and variables |
+| `${workflow.workflowId}`, `${workflow.correlationId}` | Workflow ids |
+| `${ref.output.x}`, `${ref.input.x}`, `${ref.status}` | Last attempt of the task `ref` |
+
+An expression that matches nothing, such as a task in a branch that did not run, becomes `null` and
+logs a warning. Paths use dots only (`items.0.id`, not `items[0].id`). A workflow ended by a
+`TERMINATE` task uses that task's `workflowOutput` instead. A failed workflow has no output.
+
 ---
 
 ## Task Types
@@ -112,9 +128,10 @@ These are evaluated during advancement — no queue round-trip:
 |------|---------|-------------|
 | `FORK` | Spawn parallel branches | Just creates multiple task records — no external work |
 | `JOIN` | Wait for fork branches | Condition check — no external work |
-| `DECISION` | Evaluate expression, pick branch | Expression evaluation — microseconds |
+| `SWITCH`, `DECISION` | Evaluate expression, pick branch | Expression evaluation — microseconds |
+| `DO_WHILE` | Repeat its `loopOver` tasks while a condition holds | Condition check after each iteration |
 | `SUB_WORKFLOW` | Start a child workflow | Calls `start_workflow` internally |
-| `LAMBDA` | Execute inline expression | Small computation, no external dependency |
+| `INLINE`, `LAMBDA` | Execute inline expression | Small computation, no external dependency |
 | `SET_VARIABLE` | Update workflow variables | Metadata update only |
 | `TERMINATE` | End workflow with status | State transition only |
 | `WAIT` | Wait for duration or event | Sets a timer, no external work |
@@ -122,7 +139,55 @@ These are evaluated during advancement — no queue round-trip:
 | `MAP` | Fan-out across array items | Creates N sub-tasks + auto-JOIN — configurable parallelism |
 | `WAIT_FOR_SIGNAL` | Wait for inter-workflow signal | Creates IN_PROGRESS task, completed by `send_signal()` |
 
+#### JavaScript in `SWITCH`, `INLINE` and `DO_WHILE`
+
+Scripts run in an embedded QuickJS engine. `$` is the task's resolved `inputParameters`, and the value of
+the last statement is the result. A script has no access to files, the network or the engine, and is stopped
+after 4 seconds or 64 MB. A script that fails, fails its task; `optional` applies as usual.
+
+| Type | Expression | Output |
+|------|------------|--------|
+| `SWITCH` | `evaluatorType` `value-param`: the name of an input. `javascript` or `graaljs`: a script | `evaluationResult`, `selectedCase` |
+| `INLINE` | `evaluatorType` and `expression` inside `inputParameters` | `result` |
+| `DO_WHILE` | `loopCondition`; `$` also holds the outputs of the loop and of the tasks in its body | `iteration`, and the body's outputs under each iteration's number |
+
+Tasks in a loop body are named `ref__1`, `ref__2` and so on; `${ref.output.x}` means the latest iteration. A
+loop fails after 10,000 iterations. Looping over a list (`items`) is not supported.
+
 **Why this split?** System tasks take microseconds. Enqueuing them to Kafka and back would add milliseconds of latency per task for no benefit.
+
+---
+
+## Task Retries
+
+A task that ends as `FAILED` or `TIMED_OUT` gets a new attempt while its task definition allows one.
+Only then does the workflow fail.
+
+A task marked `optional` in the workflow definition does not fail the workflow. When it has no retries
+left it becomes `COMPLETED_WITH_ERRORS`, and the workflow, joins and loops continue past it. This includes
+terminal errors, timeouts and failed sub-workflows. Tasks created at runtime (dynamic forks, `MAP` items)
+cannot be optional.
+
+| Task definition field | Default | Effect |
+|-----------------------|---------|--------|
+| `retryCount` | `3` | Attempts after the first one. `0` turns retries off. `retryCount` on the task in the workflow definition overrides it |
+| `retryDelaySeconds` | `60` | Base delay |
+| `retryLogic` | `FIXED` | `FIXED`: the base delay. `LINEAR_BACKOFF`: base × `backoffScaleFactor` × retry number. `EXPONENTIAL_BACKOFF`: base × 2^(retry number − 1) |
+| `backoffScaleFactor` | `1` | Used by `LINEAR_BACKOFF` only |
+| `retryOnErrors` | empty | When set, retry a `FAILED` task only if its reason contains one of these texts |
+| `timeoutPolicy` | `RETRY` | `TIME_OUT_WF`: a timed-out task fails the workflow without a retry |
+
+Never retried: `FAILED_WITH_TERMINAL_ERROR`, a task without a registered definition, and system tasks
+other than `HTTP`. In particular, a failed `SUB_WORKFLOW` that is not optional fails its parent.
+
+**How it works:** the failed attempt keeps its row and gets `retried = true`. The next attempt is a new
+`SCHEDULED` row with the same input and reference name, `retryCount + 1`, and `retriedTaskId` pointing
+back. Its `enqueue_at` column holds the time its delay ends. Every replica checks once a second for due
+rows and queues them. `HTTP` attempts run in the engine instead. A pause holds back waiting retries;
+ending the workflow cancels them.
+
+**Finished tasks do not change.** A second report for a finished task is accepted but ignored, so a late
+result from an attempt that timed out cannot overwrite the retry.
 
 ---
 
@@ -147,10 +212,10 @@ A periodic background task that ensures the system self-heals:
 
 | Check | Condition | Action | Why? |
 |-------|-----------|--------|------|
-| Orphaned tasks | SCHEDULED > 30s ago | Re-enqueue to task queue | Worker may have crashed before acknowledging |
-| Task timeouts | IN_PROGRESS > 10 min | Mark TIMED_OUT, retry or fail | Worker may have crashed mid-execution |
+| Orphaned tasks | SCHEDULED > 30s ago, not waiting for a retry delay | Re-enqueue to task queue | Worker may have crashed before acknowledging |
+| Task timeouts | IN_PROGRESS > 10 min | Mark TIMED_OUT, then [retry](#task-retries) or fail | Worker may have crashed mid-execution |
 | Sub-workflow stuck | Parent waiting, child finished | Advance parent | Completion event may have been lost |
-| Stuck workflows | RUNNING, zero pending tasks | Re-trigger advance | Edge case: all tasks done but workflow not completed |
+| Stuck workflows | RUNNING, no pending tasks except a `JOIN` | Re-trigger advance | Edge case: all tasks done but workflow not completed |
 
 **Why a sweeper?** In distributed systems, messages can be lost, workers can crash, and race conditions can leave state inconsistent. The sweeper provides **eventual consistency** — any workflow that gets stuck will be recovered within the sweep interval.
 
@@ -227,9 +292,10 @@ WHERE status NOT IN ('COMPLETED', 'FAILED', ...);
 | `engine/execution.rs` | Workflow start, get, search |
 | `engine/workflow_ops.rs` | Pause, resume, terminate, restart, retry |
 | `engine/task_ops.rs` | Task poll, update, routing |
+| `engine/retry.rs` | Task retries: decision, delay, dispatch when due |
 | `engine/system_tasks.rs` | FORK, JOIN, DECISION, SUB_WORKFLOW, MAP, WAIT_FOR_SIGNAL, etc. |
 | `engine/sweeper.rs` | Background recovery + CRON scheduler + heartbeat timeout |
-| `engine/scheduler.rs` | CRON expression evaluation |
+| `engine/scheduler.rs` | Cron and one-time schedules |
 | `engine/events.rs` | Event handler registration and triggering |
 | `engine/metadata.rs` | Definition CRUD |
 | `engine/admin.rs` | Health, config, queue management |
@@ -281,4 +347,4 @@ Validate workflow definitions via `POST /api/metadata/workflow/validate`. Checks
 
 ### Long-Running Task Heartbeat (110)
 
-Workers can report liveness via `POST /api/tasks/{taskId}/heartbeat`. Tasks with `heartbeatTimeoutSeconds` set in their definition are monitored by the sweeper — if `update_time` exceeds the timeout, the task is marked TIMED_OUT. Heartbeats are also stored in Redis with a 10-minute TTL for fast lookup.
+Workers can report liveness via `POST /api/tasks/{taskId}/heartbeat`. Tasks with `heartbeatTimeoutSeconds` set in their definition are monitored by the sweeper — if `update_time` exceeds the timeout, the task is marked TIMED_OUT and [retried](#task-retries) if its definition allows. Heartbeats are also stored in Redis with a 10-minute TTL for fast lookup.

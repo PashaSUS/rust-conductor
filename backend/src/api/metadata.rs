@@ -1,8 +1,10 @@
 use actix_web::{HttpResponse, web};
+use std::collections::BTreeMap;
 
 use crate::engine::WorkflowEngine;
 use crate::models::{
-    BulkResponse, InstantiateTemplateRequest, TaskDef, WorkflowDef, WorkflowTemplate,
+    BulkResponse, InstantiateTemplateRequest, TaskDef, WorkflowDef, WorkflowDefSummary,
+    WorkflowTemplate,
 };
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
@@ -12,6 +14,19 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("/workflow", web::post().to(register_workflow_def))
             .route("/workflow", web::put().to(update_workflow_defs))
             .route("/workflow", web::get().to(list_workflow_defs))
+            .route("/workflow/names", web::get().to(workflow_names))
+            .route(
+                "/workflow/names-and-versions",
+                web::get().to(workflow_names_and_versions),
+            )
+            .route(
+                "/workflow/latest-versions",
+                web::get().to(latest_workflow_defs),
+            )
+            .route(
+                "/workflow/{name}/versions",
+                web::get().to(workflow_versions),
+            )
             .route("/workflow/{name}", web::get().to(get_workflow_def))
             .route(
                 "/workflow/{name}/{version}",
@@ -39,10 +54,63 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 
 async fn register_workflow_def(
     engine: web::Data<WorkflowEngine>,
+    query: web::Query<OverwriteQuery>,
     body: web::Json<WorkflowDef>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
-    let def = engine.register_workflow_def(&body).await?;
+    let def = if query.overwrite.unwrap_or(false) {
+        engine.register_workflow_def(&body).await?
+    } else {
+        engine.create_workflow_def(&body).await?
+    };
     Ok(HttpResponse::Ok().json(def))
+}
+
+#[derive(serde::Deserialize)]
+struct OverwriteQuery {
+    overwrite: Option<bool>,
+}
+
+async fn workflow_names(
+    engine: web::Data<WorkflowEngine>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    let summaries = engine.workflow_def_summaries(None).await?;
+    let mut names: Vec<String> = summaries.into_iter().map(|s| s.name).collect();
+    names.dedup();
+    Ok(HttpResponse::Ok().json(names))
+}
+
+async fn workflow_names_and_versions(
+    engine: web::Data<WorkflowEngine>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    let mut by_name: BTreeMap<String, Vec<WorkflowDefSummary>> = BTreeMap::new();
+    for summary in engine.workflow_def_summaries(None).await? {
+        by_name
+            .entry(summary.name.clone())
+            .or_default()
+            .push(summary);
+    }
+    Ok(HttpResponse::Ok().json(by_name))
+}
+
+async fn workflow_versions(
+    engine: web::Data<WorkflowEngine>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    let versions = engine.workflow_def_summaries(Some(&path)).await?;
+    Ok(HttpResponse::Ok().json(versions))
+}
+
+async fn latest_workflow_defs(
+    engine: web::Data<WorkflowEngine>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    // Sorted by name and version, so the last one of a name wins.
+    let latest: BTreeMap<String, WorkflowDef> = engine
+        .list_workflow_defs()
+        .await?
+        .into_iter()
+        .map(|def| (def.name.clone(), def))
+        .collect();
+    Ok(HttpResponse::Ok().json(latest.into_values().collect::<Vec<_>>()))
 }
 
 async fn update_workflow_defs(

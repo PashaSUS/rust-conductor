@@ -46,6 +46,7 @@ Tables are auto-created via embedded migrations on startup. Each shard runs the 
 | `idx_workflow_name` | `workflow` | Filter by workflow type |
 | `idx_task_workflow` | `task` | Fetch all tasks for a workflow |
 | `idx_task_type_status` | `task` | Route tasks by type + status (poll queries) |
+| `idx_task_enqueue_at` | `task` | Partial index on task retries waiting for their delay to end |
 | `idx_task_unique_ref` | `task` | **Partial unique** on `(workflow_id, reference_task_name)` for non-terminal tasks — prevents duplicate scheduling |
 
 ---

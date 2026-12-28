@@ -88,6 +88,7 @@ async fn search_workflows_v2(
             query.status.as_deref(),
             query.workflow_type.as_deref(),
             query.free_text.as_deref(),
+            None,
             query.start.unwrap_or(0),
             query.size.unwrap_or(100),
             None,
@@ -297,7 +298,7 @@ async fn execute_batch_operation(
     let result: Result<Value, String> = match (method.as_str(), path) {
         ("GET", p) if p.starts_with("workflow/search") => {
             match engine
-                .search_workflows_with_cursor(None, None, None, 0, 100, None, None, false)
+                .search_workflows_with_cursor(None, None, None, None, 0, 100, None, None, false)
                 .await
             {
                 Ok(r) => Ok(serde_json::to_value(r).unwrap_or(Value::Null)),

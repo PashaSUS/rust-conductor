@@ -310,6 +310,8 @@ pub struct PollTask {
     /// Task priority (higher = polled first in batch).
     #[serde(default)]
     pub priority: i32,
+    #[serde(default)]
+    pub worker_id: Option<String>,
     /// Environment variables/secrets injected from task definition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub env_vars: Option<Value>,

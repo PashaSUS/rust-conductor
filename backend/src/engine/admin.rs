@@ -192,7 +192,7 @@ impl WorkflowEngine {
         let futs: Vec<_> = self.shards.all_shards().iter().map(|shard| {
             async move {
                 let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-                    "SELECT task_id, workflow_instance_id, domain FROM task WHERE task_def_name = $1 AND status = 'SCHEDULED'",
+                    "SELECT task_id, workflow_instance_id, domain FROM task WHERE task_def_name = $1 AND status = 'SCHEDULED' AND enqueue_at IS NULL",
                 )
                 .bind(task_type)
                 .fetch_all(shard)

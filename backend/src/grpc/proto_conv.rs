@@ -497,10 +497,10 @@ pub fn task_def_from_proto(p: &pb::TaskDefPb) -> models::TaskDef {
         name: p.name.clone(),
         description: opt_string(&p.description),
         retry_count: p.retry_count,
-        retry_logic: Default::default(),
+        retry_logic: enum_from_proto(&p.retry_logic),
         retry_delay_seconds: p.retry_delay_seconds,
         timeout_seconds: p.timeout_seconds,
-        timeout_policy: Default::default(),
+        timeout_policy: enum_from_proto(&p.timeout_policy),
         response_timeout_seconds: p.response_timeout_seconds,
         concurrent_exec_limit: if p.concurrent_exec_limit == 0 {
             None
@@ -866,6 +866,21 @@ pub use super::proto_conv_official::*;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Utility
+/// Read an enum sent as text, as `LINEAR_BACKOFF` (Conductor clients) or
+/// `LinearBackoff` (what this server sends). Anything else is the default.
+pub(crate) fn enum_from_proto<T: serde::de::DeserializeOwned + Default>(s: &str) -> T {
+    let mut name = String::with_capacity(s.len() + 4);
+    let mut after_lowercase = false;
+    for c in s.chars() {
+        if after_lowercase && c.is_ascii_uppercase() {
+            name.push('_');
+        }
+        after_lowercase = c.is_ascii_lowercase();
+        name.push(c.to_ascii_uppercase());
+    }
+    serde_json::from_value(serde_json::Value::String(name)).unwrap_or_default()
+}
+
 pub(crate) fn opt_string(s: &str) -> Option<String> {
     if s.is_empty() {
         None

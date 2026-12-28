@@ -10,6 +10,13 @@ use super::task::TaskResult;
 pub(crate) fn default_version() -> i32 {
     1
 }
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 fn default_schema_version() -> i32 {
     2
 }
@@ -409,7 +416,8 @@ impl std::fmt::Display for WorkflowStatus {
 #[serde(rename_all = "camelCase")]
 pub struct StartWorkflowRequest {
     pub name: String,
-    #[serde(default = "default_version")]
+    /// 0, null or absent starts the latest version.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub version: i32,
     #[serde(default)]
     pub input: Value,
@@ -466,17 +474,25 @@ pub struct SkipTaskRequest {
     pub task_output: Option<HashMap<String, Value>>,
 }
 
-//  CRON Scheduled Workflow
+//  Scheduled Workflow
 
+/// Starts a workflow on a timer. Set exactly one of `cronExpression` (recurring,
+/// evaluated in `timezone`) or `runAt` (one time, epoch milliseconds).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduledWorkflow {
     #[serde(default)]
     pub schedule_id: String,
     pub name: String,
+    #[serde(default)]
     pub cron_expression: String,
+    #[serde(default)]
+    pub run_at: Option<i64>,
     #[serde(default = "default_utc")]
     pub timezone: String,
+    /// Skip a run that would start later than this. Unset = always run late.
+    #[serde(default)]
+    pub misfire_grace_seconds: Option<i64>,
     pub workflow_name: String,
     #[serde(default = "default_version")]
     pub workflow_version: i32,
@@ -574,4 +590,14 @@ pub struct ValidationResult {
     pub errors: Vec<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+/// A workflow definition without its body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowDefSummary {
+    pub name: String,
+    pub version: i32,
+    pub create_time: i64,
+    pub update_time: i64,
 }

@@ -9,12 +9,15 @@ actix-web = "4"
 actix-cors = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rquickjs = "0.15"
 tokio = { version = "1", features = ["full"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "v5"] }
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+croner = "5"
 deadpool-redis = "0.23"
 redis = { version = "1.0", features = ["tokio-comp", "connection-manager"] }
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "uuid", "json"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "chrono", "uuid", "json"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tracing-actix-web = "0.7"
@@ -23,14 +26,14 @@ dotenvy = "0.15"
 thiserror = "2"
 futures = "0.3"
 num_cpus = "1"
-utoipa = { version = "5", features = ["actix_extras", "chrono", "uuid"] }
-utoipa-swagger-ui = { version = "9", features = ["actix-web", "vendored"] }
-rand = { version = "0.9", features = ["std", "small_rng"] }
+utoipa = { version = "6", features = ["actix_extras", "chrono", "uuid"] }
+utoipa-swagger-ui = { version = "10", features = ["actix-web", "vendored"] }
+rand = "0.10"
 anyhow = "1.0.102"
-lru = "0.16"
+lru = "0.19"
 
 # Prometheus metrics exposition
-prometheus = "0.13"
+prometheus = "0.14"
 lazy_static = "1"
 
 # GraphQL (optional — enable with `graphql` feature)
@@ -41,29 +44,30 @@ async-graphql-actix-web = { version = "7", optional = true }
 async-stream = { version = "0.3", optional = true }
 
 # WebSocket (optional — enable with `websocket` feature)
-actix-ws = { version = "0.4", optional = true }
+actix-ws = { version = "0.5", optional = true }
 
 # gRPC
-tonic = { version = "0.13", features = ["gzip"] }
-tonic-reflection = { version = "0.13", optional = true }
-prost = "0.13"
-prost-types = "0.13"
+tonic = { version = "0.14", features = ["gzip"] }
+tonic-reflection = { version = "0.14", optional = true }
+prost = "0.14"
+prost-types = "0.14"
+tonic-prost = "0.14"
 tower = { version = "0.5", features = ["limit"] }
 
 # Kafka (optional — only needed for PROD; DEV uses Redis Streams)
-rdkafka = { version = "0.37", features = ["tokio", "cmake-build"], optional = true }
+rdkafka = { version = "0.40", features = ["tokio", "cmake-build"], optional = true }
 
 # S3-compatible object storage (MinIO, AWS S3, etc.)
-rust-s3 = { version = "0.37", optional = true, default-features = false, features = ["tokio-rustls-tls"] }
+rust-s3 = { version = "0.39", optional = true, default-features = false, features = ["tokio-rustls-tls"] }
 
 [dev-dependencies]
 proptest = "1"
-criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }
-testcontainers = "0.27"
-testcontainers-modules = { version = "0.15", features = ["postgres", "redis", "kafka"] }
+criterion = { version = "0.8", features = ["html_reports", "async_tokio"] }
+testcontainers = "0.29"
+testcontainers-modules = { version = "0.16", features = ["postgres", "redis", "kafka"] }
 
 [build-dependencies]
-tonic-build = "0.13"
+tonic-prost-build = "0.14"
 
 [[bench]]
 name = "workflow_bench"

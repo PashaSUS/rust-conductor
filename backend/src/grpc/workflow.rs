@@ -180,6 +180,7 @@ impl pb::workflow_service_server::WorkflowService for WorkflowServiceImpl {
                 opt(&req.status),
                 opt(&req.workflow_type),
                 opt(&req.free_text),
+                None,
                 req.start,
                 req.size,
                 None,

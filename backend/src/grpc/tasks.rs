@@ -152,6 +152,7 @@ impl pb::task_service_server::TaskService for TaskServiceImpl {
                 opt(&req.task_type),
                 opt(&req.status),
                 opt(&req.free_text),
+                None,
                 req.start,
                 req.size,
             )

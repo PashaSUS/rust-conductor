@@ -19,9 +19,17 @@ pub mod workflow;
 use crate::engine::WorkflowEngine;
 use actix_web::web;
 
+/// Ids are returned as plain text, as Conductor does.
+fn plain_text(body: impl ToString) -> actix_web::HttpResponse {
+    actix_web::HttpResponse::Ok()
+        .content_type("text/plain; charset=utf-8")
+        .body(body.to_string())
+}
+
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.service(
         web::scope("/api")
+            .route("/health", web::get().to(health))
             .configure(metadata::configure)
             .configure(proxy::configure)
             .configure(bulk::configure)

@@ -45,11 +45,12 @@ impl WorkflowEngine {
         event: &str,
         active_only: bool,
     ) -> Result<Vec<EventHandler>, EngineError> {
-        let mut query = String::from("SELECT definition FROM event_handler WHERE event = $1");
-        if active_only {
-            query.push_str(" AND (definition->>'active')::bool = true");
-        }
-        let rows = sqlx::query_scalar::<_, Value>(&query)
+        let query = if active_only {
+            "SELECT definition FROM event_handler WHERE event = $1 AND (definition->>'active')::bool = true"
+        } else {
+            "SELECT definition FROM event_handler WHERE event = $1"
+        };
+        let rows = sqlx::query_scalar::<_, Value>(query)
             .bind(event)
             .fetch_all(self.shards.primary())
             .await

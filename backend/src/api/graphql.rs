@@ -218,6 +218,7 @@ impl QueryRoot {
                 status.as_deref(),
                 workflow_type.as_deref(),
                 free_text.as_deref(),
+                None,
                 start.unwrap_or(0),
                 size.unwrap_or(100),
                 None,

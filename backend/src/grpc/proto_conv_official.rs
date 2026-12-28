@@ -7,8 +7,8 @@ use serde_json::Value as JsonValue;
 use tonic::Status;
 
 use super::proto_conv::{
-    hashmap_to_opt_struct, hashmap_to_opt_struct_owned, json_to_opt_struct_owned, json_to_struct,
-    opt_string, opt_string_owned, opt_struct_to_hashmap, opt_struct_to_json_owned,
+    enum_from_proto, hashmap_to_opt_struct, hashmap_to_opt_struct_owned, json_to_opt_struct_owned,
+    json_to_struct, opt_string, opt_string_owned, opt_struct_to_hashmap, opt_struct_to_json_owned,
     parse_task_status, struct_to_json,
 };
 use crate::grpc::official::pb as opb;
@@ -255,10 +255,10 @@ pub fn task_def_from_official(p: &opb::OfTaskDefPb) -> models::TaskDef {
         name: p.name.clone(),
         description: opt_string(&p.description),
         retry_count: p.retry_count,
-        retry_logic: Default::default(),
+        retry_logic: enum_from_proto(&p.retry_logic),
         retry_delay_seconds: p.retry_delay_seconds,
         timeout_seconds: p.timeout_seconds,
-        timeout_policy: Default::default(),
+        timeout_policy: enum_from_proto(&p.timeout_policy),
         response_timeout_seconds: p.response_timeout_seconds,
         concurrent_exec_limit: if p.concurrent_exec_limit == 0 {
             None

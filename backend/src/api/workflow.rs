@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use crate::engine::WorkflowEngine;
 use crate::models::{
-    ModifyWorkflowRequest, RerunWorkflowRequest, SendSignalRequest, SkipTaskRequest,
-    StartWorkflowRequest,
+    ModifyWorkflowRequest, RerunWorkflowRequest, SearchResult, SendSignalRequest, SkipTaskRequest,
+    StartWorkflowRequest, Workflow, WorkflowSummary,
 };
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
@@ -14,9 +14,21 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .route("", web::post().to(start_workflow))
             .route("/stats", web::get().to(workflow_stats))
             .route("/search", web::get().to(search_workflows))
+            .route("/search-v2", web::get().to(search_full_workflows))
             .route("/signal", web::post().to(send_signal))
             .route("/metrics/{name}", web::get().to(workflow_metrics))
             .route("/running/{name}", web::get().to(get_running_workflows))
+            .route("/decide/{workflowId}", web::put().to(decide_workflow))
+            .route(
+                "/{name}/correlated/{correlationId}",
+                web::get().to(get_correlated),
+            )
+            .route("/{name}/correlated", web::post().to(get_correlated_batch))
+            .route("/{workflowId}/tasks", web::get().to(get_workflow_tasks))
+            .route(
+                "/{workflowId}/terminate-remove",
+                web::delete().to(terminate_and_remove),
+            )
             .route("/{workflowId}", web::get().to(get_workflow))
             .route("/{workflowId}", web::delete().to(terminate_workflow))
             .route("/{workflowId}/status", web::get().to(get_workflow_status))
@@ -54,14 +66,17 @@ async fn start_workflow(
     body: web::Json<StartWorkflowRequest>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
     let id = engine.start_workflow(&body).await?;
-    Ok(HttpResponse::Ok().json(id))
+    Ok(super::plain_text(id))
 }
 
 async fn get_workflow(
     engine: web::Data<WorkflowEngine>,
     path: web::Path<String>,
+    query: web::Query<IncludeTasksQuery>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
-    let wf = engine.get_workflow(&path.into_inner()).await?;
+    let wf = engine
+        .get_workflow_status(&path.into_inner(), query.include_tasks.unwrap_or(true))
+        .await?;
     Ok(HttpResponse::Ok().json(wf))
 }
 
@@ -125,19 +140,142 @@ async fn search_workflows(
             .filter(|s| !s.is_empty())
             .collect()
     });
-    let result = engine
+    Ok(HttpResponse::Ok().json(run_search(&engine, &query, tags).await?))
+}
+
+/// Like `/search`, with whole workflows instead of summaries.
+async fn search_full_workflows(
+    engine: web::Data<WorkflowEngine>,
+    query: web::Query<SearchQuery>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    let found = run_search(&engine, &query, None).await?;
+    let ids = found.results.into_iter().map(|w| w.workflow_id).collect();
+    Ok(HttpResponse::Ok().json(SearchResult {
+        total_hits: found.total_hits,
+        results: engine.get_workflows(ids, true).await?,
+        next_cursor: found.next_cursor,
+    }))
+}
+
+async fn run_search(
+    engine: &WorkflowEngine,
+    query: &SearchQuery,
+    tags: Option<Vec<String>>,
+) -> Result<SearchResult<WorkflowSummary>, crate::engine::EngineError> {
+    engine
         .search_workflows_with_cursor(
             query.status.as_deref(),
             query.workflow_type.as_deref(),
             query.free_text.as_deref(),
+            query.query.as_deref(),
             query.start.unwrap_or(0),
             query.size.unwrap_or(100),
             tags.as_deref(),
             query.cursor.as_deref(),
             query.root_only.unwrap_or(false),
         )
+        .await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CorrelatedQuery {
+    include_closed: Option<bool>,
+    include_tasks: Option<bool>,
+}
+
+async fn get_correlated(
+    engine: web::Data<WorkflowEngine>,
+    path: web::Path<(String, String)>,
+    query: web::Query<CorrelatedQuery>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    let (name, correlation_id) = path.into_inner();
+    let workflows = engine
+        .get_correlated_workflows(
+            &name,
+            &[correlation_id],
+            query.include_closed.unwrap_or(false),
+            query.include_tasks.unwrap_or(false),
+        )
         .await?;
-    Ok(HttpResponse::Ok().json(result))
+    Ok(HttpResponse::Ok().json(workflows))
+}
+
+async fn get_correlated_batch(
+    engine: web::Data<WorkflowEngine>,
+    path: web::Path<String>,
+    query: web::Query<CorrelatedQuery>,
+    body: web::Json<Vec<String>>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    let workflows = engine
+        .get_correlated_workflows(
+            &path.into_inner(),
+            &body,
+            query.include_closed.unwrap_or(false),
+            query.include_tasks.unwrap_or(false),
+        )
+        .await?;
+    let mut by_id: HashMap<String, Vec<Workflow>> =
+        body.iter().map(|id| (id.clone(), vec![])).collect();
+    for workflow in workflows {
+        let id = workflow.correlation_id.clone().unwrap_or_default();
+        by_id.entry(id).or_default().push(workflow);
+    }
+    Ok(HttpResponse::Ok().json(by_id))
+}
+
+/// `status` may be repeated or hold several values separated by commas.
+async fn get_workflow_tasks(
+    engine: web::Data<WorkflowEngine>,
+    path: web::Path<String>,
+    query: web::Query<Vec<(String, String)>>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    let number = |name: &str, default: usize| {
+        let value = query.iter().find(|(key, _)| key == name);
+        value.map_or(Ok(default), |(_, v)| v.parse()).map_err(|_| {
+            crate::engine::EngineError::InvalidInput(format!("{name} is not a positive number"))
+        })
+    };
+    let (start, count) = (number("start", 0)?, number("count", 15)?);
+    let statuses: Vec<String> = query
+        .iter()
+        .filter(|(key, _)| key == "status")
+        .flat_map(|(_, value)| value.split(','))
+        .map(|status| status.trim().to_uppercase())
+        .filter(|status| !status.is_empty())
+        .collect();
+
+    let mut tasks = engine.get_workflow(&path.into_inner()).await?.tasks;
+    if !statuses.is_empty() {
+        tasks.retain(|task| statuses.contains(&task.status.to_string()));
+    }
+    Ok(HttpResponse::Ok().json(SearchResult {
+        total_hits: tasks.len() as i64,
+        results: tasks.into_iter().skip(start).take(count).collect(),
+        next_cursor: None,
+    }))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoveQuery {
+    reason: Option<String>,
+    archive_workflow: Option<bool>,
+}
+
+async fn terminate_and_remove(
+    engine: web::Data<WorkflowEngine>,
+    path: web::Path<String>,
+    query: web::Query<RemoveQuery>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    engine
+        .terminate_and_remove(
+            &path.into_inner(),
+            query.reason.as_deref(),
+            query.archive_workflow.unwrap_or(true),
+        )
+        .await?;
+    Ok(HttpResponse::Ok().finish())
 }
 
 #[derive(serde::Deserialize)]
@@ -151,10 +289,12 @@ struct SearchQuery {
     status: Option<String>,
     workflow_type: Option<String>,
     free_text: Option<String>,
+    query: Option<String>,
     start: Option<i64>,
     size: Option<i64>,
     tags: Option<String>,
     cursor: Option<String>,
+    #[serde(alias = "topLevelOnly")]
     root_only: Option<bool>,
 }
 
@@ -262,7 +402,7 @@ async fn start_workflow_by_name(
 ) -> Result<HttpResponse, crate::engine::EngineError> {
     let req = StartWorkflowRequest {
         name: path.into_inner(),
-        version: query.version.unwrap_or(1),
+        version: query.version.unwrap_or(0),
         input: body.into_inner(),
         correlation_id: query.correlation_id.clone(),
         priority: query.priority.unwrap_or(0),
@@ -277,7 +417,7 @@ async fn start_workflow_by_name(
         parent_workflow_task_id: None,
     };
     let id = engine.start_workflow(&req).await?;
-    Ok(HttpResponse::Ok().json(id))
+    Ok(super::plain_text(id))
 }
 
 async fn workflow_metrics(

@@ -2,16 +2,20 @@ use actix_web::{HttpResponse, web};
 use serde_json::Value;
 
 use crate::engine::WorkflowEngine;
-use crate::models::{TaskDef, TaskUpdateRequest};
+use crate::models::{SearchResult, TaskDef, TaskSummary, TaskUpdateRequest};
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.service(
         web::scope("/tasks")
             .route("", web::post().to(update_task))
+            .route("/update-v2", web::post().to(update_task_and_poll))
             .route("/search", web::get().to(search_tasks))
+            .route("/search-v2", web::get().to(search_full_tasks))
             .route("/poll/{taskType}", web::get().to(poll_task))
             .route("/poll/batch/{taskType}", web::get().to(batch_poll))
+            .route("/queue/size", web::get().to(queue_size))
             .route("/queue/sizes", web::get().to(queue_sizes))
+            .route("/queue/requeue/{taskType}", web::post().to(requeue_tasks))
             .route("/queue/all", web::get().to(queue_all))
             .route("/queue/all/verbose", web::get().to(queue_all_verbose))
             .route("/queue/polldata", web::get().to(poll_data))
@@ -76,7 +80,18 @@ async fn update_task(
     body: web::Json<TaskUpdateRequest>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
     let id = engine.update_task(&body).await?;
-    Ok(HttpResponse::Ok().json(id))
+    Ok(super::plain_text(id))
+}
+
+/// Reports a result and returns the worker's next task, if one is waiting.
+async fn update_task_and_poll(
+    engine: web::Data<WorkflowEngine>,
+    body: web::Json<TaskUpdateRequest>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    match engine.update_task_and_poll(&body).await? {
+        Some(task) => Ok(HttpResponse::Ok().json(task)),
+        None => Ok(HttpResponse::NoContent().finish()),
+    }
 }
 
 async fn get_task(
@@ -109,9 +124,14 @@ async fn get_task_logs(
 async fn add_task_log(
     engine: web::Data<WorkflowEngine>,
     path: web::Path<String>,
-    body: web::Json<LogMessage>,
+    body: web::Bytes,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
-    engine.add_task_log(&path.into_inner(), &body.log).await?;
+    // The body is the log line itself; `{"log": "..."}` is accepted as well.
+    let log = match serde_json::from_slice::<LogMessage>(&body) {
+        Ok(message) => message.log,
+        Err(_) => String::from_utf8_lossy(&body).into_owned(),
+    };
+    engine.add_task_log(&path.into_inner(), &log).await?;
     Ok(HttpResponse::Ok().finish())
 }
 
@@ -119,24 +139,89 @@ async fn search_tasks(
     engine: web::Data<WorkflowEngine>,
     query: web::Query<TaskSearchQuery>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
-    let result = engine
+    Ok(HttpResponse::Ok().json(run_search(&engine, &query).await?))
+}
+
+/// Like `/search`, with whole tasks instead of summaries.
+async fn search_full_tasks(
+    engine: web::Data<WorkflowEngine>,
+    query: web::Query<TaskSearchQuery>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    let found = run_search(&engine, &query).await?;
+    let ids = found
+        .results
+        .into_iter()
+        .filter_map(|t| t.task_id)
+        .collect();
+    Ok(HttpResponse::Ok().json(SearchResult {
+        total_hits: found.total_hits,
+        results: engine.get_tasks(ids).await?,
+        next_cursor: None,
+    }))
+}
+
+async fn run_search(
+    engine: &WorkflowEngine,
+    query: &TaskSearchQuery,
+) -> Result<SearchResult<TaskSummary>, crate::engine::EngineError> {
+    engine
         .search_tasks(
             query.workflow_id.as_deref(),
             query.task_type.as_deref(),
             query.status.as_deref(),
             query.free_text.as_deref(),
+            query.query.as_deref(),
             query.start.unwrap_or(0),
             query.size.unwrap_or(100),
         )
-        .await?;
-    Ok(HttpResponse::Ok().json(result))
+        .await
 }
 
+/// All queues, or only those named by `taskType`, which may be repeated.
 async fn queue_sizes(
     engine: web::Data<WorkflowEngine>,
+    query: web::Query<Vec<(String, String)>>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
-    let sizes = engine.get_queue_sizes().await?;
+    let mut sizes = engine.get_queue_sizes().await?;
+    let wanted: Vec<&str> = query
+        .iter()
+        .filter(|(key, _)| key == "taskType")
+        .flat_map(|(_, value)| value.split(','))
+        .collect();
+    if !wanted.is_empty() {
+        sizes = wanted
+            .iter()
+            .map(|name| (name.to_string(), sizes.get(*name).copied().unwrap_or(0)))
+            .collect();
+    }
     Ok(HttpResponse::Ok().json(sizes))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueSizeQuery {
+    task_type: String,
+    domain: Option<String>,
+}
+
+async fn queue_size(
+    engine: web::Data<WorkflowEngine>,
+    query: web::Query<QueueSizeQuery>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    let queue = match query.domain.as_deref().filter(|d| !d.is_empty()) {
+        Some(domain) => format!("{domain}:{}", query.task_type),
+        None => query.task_type.clone(),
+    };
+    let sizes = engine.get_queue_sizes().await?;
+    Ok(HttpResponse::Ok().json(sizes.get(&queue).copied().unwrap_or(0)))
+}
+
+async fn requeue_tasks(
+    engine: web::Data<WorkflowEngine>,
+    path: web::Path<String>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    let count = engine.requeue_pending_tasks(&path.into_inner()).await?;
+    Ok(super::plain_text(count))
 }
 
 #[derive(serde::Deserialize)]
@@ -171,6 +256,7 @@ struct TaskSearchQuery {
     task_type: Option<String>,
     status: Option<String>,
     free_text: Option<String>,
+    query: Option<String>,
     start: Option<i64>,
     size: Option<i64>,
 }
@@ -185,7 +271,7 @@ async fn update_task_by_ref_name(
     let task_id = engine
         .update_task_by_ref_name(&workflow_id, &task_ref_name, &status, &output)
         .await?;
-    Ok(HttpResponse::Ok().json(task_id))
+    Ok(super::plain_text(task_id))
 }
 
 async fn in_progress_tasks(

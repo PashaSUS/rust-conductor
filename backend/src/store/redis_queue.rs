@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
-use super::redis::ShardedRedis;
+use super::redis::{RESPONSE_TIMEOUT, ShardedRedis};
 
 const CONSUMER_GROUP: &str = "conductor-workers";
 
@@ -37,15 +37,18 @@ fn consumer_name() -> &'static str {
 #[derive(Clone)]
 pub struct RedisTaskQueue {
     redis: ShardedRedis,
+    /// Connections that wait for tasks, apart from those for other commands.
+    polls: ShardedRedis,
     /// Tracks which consumer groups we have already created (idempotent, but
     /// avoids a round-trip every enqueue).
     known_groups: Arc<RwLock<HashSet<String>>>,
 }
 
 impl RedisTaskQueue {
-    pub fn new(redis: ShardedRedis) -> Self {
+    pub fn new(redis: ShardedRedis, polls: ShardedRedis) -> Self {
         Self {
             redis,
+            polls,
             known_groups: Arc::new(RwLock::new(HashSet::new())),
         }
     }
@@ -156,21 +159,45 @@ impl RedisTaskQueue {
     /// Dequeue a single task_id from the Redis stream for the given task type.
     /// Returns `None` if no message is available within the timeout.
     pub async fn dequeue(&self, task_type: &str) -> Option<String> {
+        // 500ms timeout, same as Kafka impl
+        let (mut conn, streams) = self
+            .read_stream(task_type, 1, Duration::from_millis(500))
+            .await?;
+        // Response: [[stream_key, [[msg_id, [field, value, ...]]]]]
+        self.extract_and_ack(&mut conn, &Self::stream_key(task_type), &streams, task_type)
+            .await
+    }
+
+    /// Waits up to `block` for messages. Also returns the connection, for the ACK.
+    async fn read_stream(
+        &self,
+        task_type: &str,
+        count: usize,
+        block: Duration,
+    ) -> Option<(deadpool_redis::Connection, Vec<redis::Value>)> {
         self.ensure_group(task_type).await.ok()?;
 
         let key = Self::stream_key(task_type);
-        let pool = self.redis.pool_for_key(&key);
-        let mut conn = pool.get().await.ok()?;
+        let mut conn = match self.polls.pool_for_key(&key).get().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                tracing::warn!(task_type = %task_type, error = %e, "No Redis connection for poll");
+                return None;
+            }
+        };
+        // Must outlast BLOCK. If the client stops listening first, Redis can hand
+        // a task to nobody, and it stays lost until the sweeper finds it.
+        conn.set_response_timeout(block + RESPONSE_TIMEOUT);
 
-        // XREADGROUP GROUP <group> <consumer> COUNT 1 BLOCK <ms> STREAMS <key> >
+        // XREADGROUP GROUP <group> <consumer> COUNT <n> BLOCK <ms> STREAMS <key> >
         let result: Result<redis::Value, _> = redis::cmd("XREADGROUP")
             .arg("GROUP")
             .arg(CONSUMER_GROUP)
             .arg(consumer_name())
             .arg("COUNT")
-            .arg(1)
+            .arg(count)
             .arg("BLOCK")
-            .arg(500) // 500ms timeout, same as Kafka impl
+            .arg(block.as_millis() as u64)
             .arg("STREAMS")
             .arg(&key)
             .arg(">")
@@ -178,12 +205,12 @@ impl RedisTaskQueue {
             .await;
 
         match result {
-            Ok(redis::Value::Array(streams)) => {
-                // Response: [[stream_key, [[msg_id, [field, value, ...]]]]]
-                self.extract_and_ack(&mut conn, &key, &streams, task_type)
-                    .await
+            Ok(redis::Value::Array(streams)) => Some((conn, streams)),
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!(task_type = %task_type, error = %e, "Redis poll failed");
+                None
             }
-            _ => None,
         }
     }
 
@@ -194,40 +221,11 @@ impl RedisTaskQueue {
         count: usize,
         timeout: Duration,
     ) -> Vec<String> {
-        if self.ensure_group(task_type).await.is_err() {
+        let Some((mut conn, streams)) = self.read_stream(task_type, count, timeout).await else {
             return vec![];
-        }
-
-        let key = Self::stream_key(task_type);
-        let pool = self.redis.pool_for_key(&key);
-        let mut conn = match pool.get().await {
-            Ok(c) => c,
-            Err(_) => return vec![],
         };
-
-        let block_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
-
-        let result: Result<redis::Value, _> = redis::cmd("XREADGROUP")
-            .arg("GROUP")
-            .arg(CONSUMER_GROUP)
-            .arg(consumer_name())
-            .arg("COUNT")
-            .arg(count)
-            .arg("BLOCK")
-            .arg(block_ms)
-            .arg("STREAMS")
-            .arg(&key)
-            .arg(">")
-            .query_async(&mut *conn)
-            .await;
-
-        match result {
-            Ok(redis::Value::Array(streams)) => {
-                self.extract_batch_and_ack(&mut conn, &key, &streams, task_type)
-                    .await
-            }
-            _ => vec![],
-        }
+        self.extract_batch_and_ack(&mut conn, &Self::stream_key(task_type), &streams, task_type)
+            .await
     }
 
     /// Check that the Redis backend is reachable (always true if we got here,

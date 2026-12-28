@@ -6,8 +6,15 @@ use uuid::Uuid;
 
 use super::WorkflowEngine;
 use super::error::EngineError;
-use super::expression::{evaluate_condition_tree, evaluate_loop_condition, resolve_value};
+use super::expression::{
+    add_loop_aliases, evaluate_condition_tree, evaluate_loop_condition, is_simple_loop_condition,
+    loop_body, loop_iteration, resolve_value, strip_iteration,
+};
+use super::script;
 use crate::models::*;
+
+/// Stops a loop whose condition never becomes false.
+const MAX_LOOP_ITERATIONS: usize = 10_000;
 
 impl WorkflowEngine {
     /// Create a task record in the DB. Returns `(task_id, is_new)`.
@@ -60,19 +67,7 @@ impl WorkflowEngine {
                 .unwrap_or_else(|_| Value::Object(Default::default()));
             let raw_str = raw.to_string();
             if raw_str.contains("${") {
-                let task_output_rows: Vec<(String, Value)> = sqlx::query_as(
-                    "SELECT reference_task_name, output_data FROM task \
-                     WHERE workflow_instance_id = $1 \
-                     AND status IN ('COMPLETED','SKIPPED','COMPLETED_WITH_ERRORS')",
-                )
-                .bind(workflow_id)
-                .fetch_all(db)
-                .await
-                .map_err(|e| {
-                    tracing::error!(workflow_id = %workflow_id, ref_name = %task_def.task_reference_name, error = %e, "DB error fetching task outputs for template resolution");
-                    EngineError::Database(e.to_string())
-                })?;
-                let task_outputs: HashMap<String, Value> = task_output_rows.into_iter().collect();
+                let task_outputs = self.task_outputs(workflow_id).await?;
                 resolve_value(&raw, input, &task_outputs, workflow_id)
             } else {
                 raw
@@ -256,7 +251,7 @@ impl WorkflowEngine {
         let db = self.shards.shard_for(workflow_id);
         for ref_name in &task_def.join_on {
             let status: Option<String> = sqlx::query_scalar(
-                "SELECT status FROM task WHERE workflow_instance_id = $1 AND reference_task_name = $2 ORDER BY seq DESC LIMIT 1",
+                "SELECT status FROM task WHERE workflow_instance_id = $1 AND reference_task_name = $2 ORDER BY seq DESC, retry_count DESC LIMIT 1",
             )
             .bind(workflow_id)
             .bind(ref_name)
@@ -275,6 +270,43 @@ impl WorkflowEngine {
         Ok(true)
     }
 
+    /// Record a task whose input is already resolved. [`Self::insert_task_record`]
+    /// would resolve the definition's `inputParameters` a second time.
+    async fn insert_resolved_task(
+        &self,
+        workflow_id: &str,
+        task_def: &WorkflowTask,
+        task_input: &Value,
+        seq: i32,
+        status: &str,
+        output: &Value,
+    ) -> Result<(String, bool), EngineError> {
+        let mut def = task_def.clone();
+        def.input_parameters.clear();
+        self.insert_task_record(workflow_id, &def, task_input, seq, status, output, None)
+            .await
+    }
+
+    /// Record a system task that could not be evaluated, so that the workflow
+    /// fails, or continues past it when it is optional.
+    async fn insert_failed_task(
+        &self,
+        workflow_id: &str,
+        task_def: &WorkflowTask,
+        task_input: &Value,
+        seq: i32,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        let output = serde_json::json!({ "error": reason });
+        let (task_id, is_new) = self
+            .insert_resolved_task(workflow_id, task_def, task_input, seq, "FAILED", &output)
+            .await?;
+        if is_new {
+            self.fail_task(workflow_id, &task_id, reason).await?;
+        }
+        Ok(())
+    }
+
     /// DECISION / SWITCH — auto-complete with the selected branch, then
     /// schedule the first task of that branch.
     pub(crate) async fn handle_decision_task(
@@ -285,18 +317,32 @@ impl WorkflowEngine {
         input: &Value,
         seq: i32,
     ) -> Result<(), EngineError> {
-        let case_value = self.evaluate_case_value(task_def, input);
-        let output = serde_json::json!({ "selectedBranch": &case_value });
+        let task_input = self
+            .resolve_task_input(workflow_id, task_def, input)
+            .await?;
+        let case_value = match self.evaluate_case_value(task_def, &task_input, input).await {
+            Ok(value) => value,
+            Err(reason) => {
+                return self
+                    .insert_failed_task(workflow_id, task_def, &task_input, seq, &reason)
+                    .await;
+            }
+        };
+        // `selectedBranch` is what this engine reads; the others are Conductor's.
+        let output = serde_json::json!({
+            "selectedBranch": &case_value,
+            "selectedCase": &case_value,
+            "evaluationResult": [&case_value],
+        });
 
         let (_task_id, is_new) = self
-            .insert_task_record(
+            .insert_resolved_task(
                 workflow_id,
                 task_def,
-                input,
+                &task_input,
                 seq,
                 "COMPLETED",
                 &output,
-                None,
             )
             .await?;
 
@@ -311,11 +357,8 @@ impl WorkflowEngine {
 
         if !branch.is_empty() {
             Box::pin(self.schedule_tasks(workflow_id, branch, input, seq + 1)).await?;
-        } else {
-            if parent_tasks.len() > 1 {
-                Box::pin(self.schedule_tasks(workflow_id, &parent_tasks[1..], input, seq + 1))
-                    .await?;
-            }
+        } else if parent_tasks.len() > 1 {
+            Box::pin(self.schedule_tasks(workflow_id, &parent_tasks[1..], input, seq + 1)).await?;
         }
 
         tracing::info!(
@@ -326,40 +369,50 @@ impl WorkflowEngine {
         Ok(())
     }
 
-    /// Evaluate case_value_param / case_expression / condition_tree against the task input.
-    pub(crate) fn evaluate_case_value(&self, task_def: &WorkflowTask, input: &Value) -> String {
+    /// The case a DECISION or SWITCH selects.
+    async fn evaluate_case_value(
+        &self,
+        task_def: &WorkflowTask,
+        task_input: &Value,
+        workflow_input: &Value,
+    ) -> Result<String, String> {
+        let text = |val: &Value| match val {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+
         // 106: Composite condition tree takes precedence when present
-        if let Some(ref tree) = task_def.condition_tree {
-            return if evaluate_condition_tree(tree, input) {
-                "true".to_string()
-            } else {
-                "false".to_string()
+        if let Some(tree) = &task_def.condition_tree {
+            return Ok(evaluate_condition_tree(tree, workflow_input).to_string());
+        }
+
+        if let Some(expression) = &task_def.expression {
+            return match task_def.evaluator_type.as_deref().unwrap_or("value-param") {
+                "value-param" => Ok(task_input.get(expression).map_or("null".into(), text)),
+                "javascript" | "graaljs" => script::evaluate(expression, task_input)
+                    .await
+                    .map(|v| text(&v)),
+                other => Err(format!("No evaluator registered for type: {other}")),
             };
         }
 
-        if let Some(param) = &task_def.case_value_param {
-            if let Some(val) = input.get(param) {
-                return match val {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-            }
-            if let Some(val) = task_def.input_parameters.get(param) {
-                return match val {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-            }
-        }
-        if let Some(expr) = &task_def.case_expression
-            && let Some(val) = input.get(expr.as_str())
+        if let Some(param) = &task_def.case_value_param
+            && let Some(val) = task_input.get(param).or_else(|| workflow_input.get(param))
         {
-            return match val {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
+            return Ok(text(val));
         }
-        String::new()
+        if let Some(expression) = &task_def.case_expression {
+            if let Some(val) = task_input
+                .get(expression)
+                .or_else(|| workflow_input.get(expression))
+            {
+                return Ok(text(val));
+            }
+            return script::evaluate(expression, task_input)
+                .await
+                .map(|v| text(&v));
+        }
+        Ok(String::new())
     }
 
     /// SUB_WORKFLOW — create the task as IN_PROGRESS first, then start a child
@@ -445,7 +498,8 @@ impl WorkflowEngine {
         // Update the parent's task with the child's id (on parent's shard).
         let parent_db = self.shards.shard_for(workflow_id);
         if let Err(e) =
-            sqlx::query("UPDATE task SET sub_workflow_id = $2, output_data = $3 WHERE task_id = $1")
+            // A child made of system tasks may already have completed this task.
+            sqlx::query("UPDATE task SET sub_workflow_id = $2, output_data = CASE WHEN status = 'IN_PROGRESS' THEN $3 ELSE output_data END WHERE task_id = $1")
                 .bind(&task_id)
                 .bind(&child_id)
                 .bind(serde_json::json!({ "subWorkflowId": &child_id }))
@@ -540,12 +594,13 @@ impl WorkflowEngine {
             // Task already exists — if it's still SCHEDULED, re-enqueue it
             // because the original Kafka push may have been lost.
             let db = self.shards.shard_for(workflow_id);
-            let status: Option<String> =
-                sqlx::query_scalar("SELECT status FROM task WHERE task_id = $1")
-                    .bind(&task_id)
-                    .fetch_optional(db)
-                    .await
-                    .map_err(|e| EngineError::Database(e.to_string()))?;
+            let status: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM task WHERE task_id = $1 AND enqueue_at IS NULL",
+            )
+            .bind(&task_id)
+            .fetch_optional(db)
+            .await
+            .map_err(|e| EngineError::Database(e.to_string()))?;
 
             if status.as_deref() == Some("SCHEDULED") {
                 tracing::warn!(
@@ -760,7 +815,7 @@ impl WorkflowEngine {
 
     // ── HTTP ─────────────────────────────────────────────────────────────
 
-    /// HTTP — execute an HTTP request inline.
+    /// HTTP — execute an HTTP request inline. Returns the task id.
     /// Input parameters:
     ///   http_request: { uri, method, headers, body, connectionTimeOut, readTimeOut }
     pub(crate) async fn handle_http_task(
@@ -769,7 +824,7 @@ impl WorkflowEngine {
         task_def: &WorkflowTask,
         input: &Value,
         seq: i32,
-    ) -> Result<(), EngineError> {
+    ) -> Result<String, EngineError> {
         let task_input = self
             .resolve_task_input(workflow_id, task_def, input)
             .await?;
@@ -787,9 +842,21 @@ impl WorkflowEngine {
             .await?;
 
         if !is_new {
-            return Ok(());
+            return Ok(task_id);
         }
 
+        self.execute_http_task(workflow_id, &task_id, &task_input)
+            .await?;
+        Ok(task_id)
+    }
+
+    /// Send the request of an IN_PROGRESS HTTP task and record the result on it.
+    pub(crate) async fn execute_http_task(
+        &self,
+        workflow_id: &str,
+        task_id: &str,
+        task_input: &Value,
+    ) -> Result<(), EngineError> {
         let http_req = task_input
             .get("http_request")
             .cloned()
@@ -798,13 +865,13 @@ impl WorkflowEngine {
         let uri = http_req.get("uri").and_then(|v| v.as_str()).unwrap_or("");
 
         if uri.is_empty() {
-            self.fail_task(
-                workflow_id,
-                &task_id,
-                "HTTP task missing 'uri' in http_request",
-            )
-            .await?;
-            return Ok(());
+            return self
+                .fail_task(
+                    workflow_id,
+                    task_id,
+                    "HTTP task missing 'uri' in http_request",
+                )
+                .await;
         }
 
         let method = http_req
@@ -859,8 +926,7 @@ impl WorkflowEngine {
             }
         }
 
-        let now = Utc::now();
-        match req_builder.send().await {
+        let (task_status, output, reason) = match req_builder.send().await {
             Ok(response) => {
                 let status_code = response.status().as_u16();
                 let resp_headers: HashMap<String, String> = response
@@ -878,37 +944,40 @@ impl WorkflowEngine {
                     }
                 });
 
-                let task_status = if (200..400).contains(&status_code) {
-                    "COMPLETED"
-                } else {
-                    "FAILED"
-                };
-
-                let db = self.shards.shard_for(workflow_id);
-                sqlx::query(
-                    "UPDATE task SET status = $2, output_data = $3, end_time = $4, update_time = $4 WHERE task_id = $1",
-                )
-                .bind(&task_id)
-                .bind(task_status)
-                .bind(&output)
-                .bind(now)
-                .execute(db)
-                .await
-                .map_err(|e| EngineError::Database(e.to_string()))?;
-
-                if task_status == "FAILED" {
-                    tracing::warn!(workflow_id = %workflow_id, status_code = status_code, uri = %uri, "HTTP task failed with non-2xx/3xx status");
-                } else {
+                if (200..400).contains(&status_code) {
                     tracing::info!(workflow_id = %workflow_id, status_code = status_code, uri = %uri, "HTTP task completed");
+                    ("COMPLETED", output, None)
+                } else {
+                    tracing::warn!(workflow_id = %workflow_id, status_code = status_code, uri = %uri, "HTTP task failed with non-2xx/3xx status");
+                    (
+                        "FAILED",
+                        output,
+                        Some(format!("HTTP request returned status {status_code}")),
+                    )
                 }
             }
             Err(e) => {
-                let reason = format!("HTTP request failed: {e}");
-                self.fail_task(workflow_id, &task_id, &reason).await?;
                 tracing::error!(workflow_id = %workflow_id, uri = %uri, error = %e, "HTTP task request failed");
+                (
+                    "FAILED",
+                    Value::Object(Default::default()),
+                    Some(format!("HTTP request failed: {e}")),
+                )
             }
-        }
+        };
 
+        // The task may have been canceled or timed out while the request ran.
+        sqlx::query(
+            "UPDATE task SET status = $2, output_data = $3, reason_for_incompletion = $4, end_time = NOW(), update_time = NOW() \
+             WHERE task_id = $1 AND status = 'IN_PROGRESS'",
+        )
+        .bind(task_id)
+        .bind(task_status)
+        .bind(&output)
+        .bind(&reason)
+        .execute(self.shards.shard_for(workflow_id))
+        .await
+        .map_err(|e| EngineError::Database(e.to_string()))?;
         Ok(())
     }
 
@@ -948,10 +1017,10 @@ impl WorkflowEngine {
 
     // ── DO_WHILE ─────────────────────────────────────────────────────────
 
-    /// DO_WHILE — execute loop_over tasks sequentially, re-evaluating the
-    /// loop_condition after each iteration. The loop runs at least once.
-    /// The loop_condition is evaluated as a simple truthy check on
-    /// the last task's output field specified in the condition.
+    /// DO_WHILE — run `loop_over` once, then again while `loop_condition` holds.
+    /// Schedules the first iteration; the workflow's advances run the body and
+    /// call [`Self::finish_loop_iteration`]. The task's output holds the current
+    /// `iteration` and, by iteration number, the outputs of the body tasks.
     pub(crate) async fn handle_do_while_task(
         &self,
         workflow_id: &str,
@@ -964,151 +1033,116 @@ impl WorkflowEngine {
             .await?;
 
         if task_def.loop_over.is_empty() {
-            let output = serde_json::json!({ "iteration": 0 });
-            self.insert_task_record(
-                workflow_id,
-                task_def,
-                &task_input,
-                seq,
-                "COMPLETED",
-                &output,
-                None,
-            )
-            .await?;
             tracing::warn!(workflow_id = %workflow_id, "DO_WHILE has empty loop_over, auto-completing");
-            return Ok(());
         }
-
-        let (task_id, is_new) = self
-            .insert_task_record(
-                workflow_id,
-                task_def,
-                &task_input,
-                seq,
-                "IN_PROGRESS",
-                &Value::Object(Default::default()),
-                None,
-            )
+        let (status, iteration) = if task_def.loop_over.is_empty() {
+            ("COMPLETED", 0)
+        } else {
+            ("IN_PROGRESS", 1)
+        };
+        let output = serde_json::json!({ "iteration": iteration });
+        let (_task_id, is_new) = self
+            .insert_resolved_task(workflow_id, task_def, &task_input, seq, status, &output)
             .await?;
 
-        if !is_new {
-            return Ok(());
+        if is_new && iteration == 1 {
+            let body = loop_body(task_def, 1);
+            Box::pin(self.schedule_tasks(workflow_id, &body, input, seq + 1)).await?;
         }
+        Ok(())
+    }
 
-        let max_iterations = 100;
-        let mut iteration = 0;
+    /// Called when every body task of the current iteration is finished: moves
+    /// `task` to the next iteration, whose body the caller then schedules, or
+    /// ends the loop.
+    pub(crate) async fn finish_loop_iteration(
+        &self,
+        workflow_id: &str,
+        task_def: &WorkflowTask,
+        task: &TaskResult,
+        input: &Value,
+    ) -> Result<(), EngineError> {
+        let db = self.shards.shard_for(workflow_id);
+        let iteration = loop_iteration(&task.output_data);
+        let outputs = self.task_outputs(workflow_id).await?;
 
-        loop {
-            iteration += 1;
-            if iteration > max_iterations {
-                self.fail_task(
-                    workflow_id,
-                    &task_id,
-                    &format!("DO_WHILE exceeded max iterations ({})", max_iterations),
-                )
-                .await?;
-                tracing::error!(workflow_id = %workflow_id, "DO_WHILE hit max iterations");
-                return Ok(());
-            }
-
-            // Schedule the loop body with unique ref names per iteration
-            let iter_tasks: Vec<WorkflowTask> = task_def
-                .loop_over
-                .iter()
-                .map(|t| {
-                    let mut clone = t.clone();
-                    clone.task_reference_name = format!("{}__{}", t.task_reference_name, iteration);
-                    clone
+        let suffix = format!("__{iteration}");
+        let body = loop_body(task_def, iteration);
+        let body_outputs: serde_json::Map<String, Value> =
+            super::advanced::collect_all_tasks(&body)
+                .into_iter()
+                .filter_map(|t| {
+                    let output = outputs.get(&t.task_reference_name)?;
+                    let name = t.task_reference_name.strip_suffix(&suffix)?;
+                    Some((name.to_string(), output.clone()))
                 })
                 .collect();
+        let mut output = task.output_data.as_object().cloned().unwrap_or_default();
+        output.insert(iteration.to_string(), Value::Object(body_outputs.clone()));
+        output.insert("iteration".into(), iteration.into());
 
-            let body_seq = seq + (iteration as i32 * 1000);
-            Box::pin(self.schedule_tasks(workflow_id, &iter_tasks, input, body_seq)).await?;
-
-            // Wait for all body tasks to complete
-            let db = self.shards.shard_for(workflow_id);
-            let mut all_done = false;
-            for attempt in 0..600 {
-                let pending: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM task WHERE workflow_instance_id = $1 AND reference_task_name = ANY($2) AND status NOT IN ('COMPLETED', 'SKIPPED', 'COMPLETED_WITH_ERRORS', 'FAILED', 'TIMED_OUT', 'CANCELED')",
-                )
-                .bind(workflow_id)
-                .bind(iter_tasks.iter().map(|t| t.task_reference_name.clone()).collect::<Vec<_>>())
-                .fetch_one(db)
-                .await
-                .map_err(|e| EngineError::Database(e.to_string()))?;
-
-                if pending == 0 {
-                    all_done = true;
-                    break;
+        let should_continue = match task_def.loop_condition.as_deref() {
+            None => Ok(false),
+            Some(condition) if is_simple_loop_condition(condition) => {
+                let last = body
+                    .last()
+                    .and_then(|t| outputs.get(&t.task_reference_name))
+                    .unwrap_or(&Value::Null);
+                Ok(evaluate_loop_condition(condition, last, iteration))
+            }
+            Some(condition) => {
+                // Resolved again, as parameters may refer to body tasks
+                let mut script_input = self
+                    .resolve_task_input(workflow_id, task_def, input)
+                    .await?
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                script_input.extend(body_outputs);
+                let mut name = Some(task_def.task_reference_name.as_str());
+                while let Some(loop_name) = name {
+                    script_input.insert(loop_name.to_string(), Value::Object(output.clone()));
+                    name = strip_iteration(loop_name);
                 }
-                if attempt < 599 {
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
+                script::evaluate(condition, &Value::Object(script_input))
+                    .await
+                    .map(|result| script::is_true(&result))
+                    .map_err(|e| format!("Unable to evaluate condition {condition}: {e}"))
             }
+        };
+        let should_continue = match should_continue {
+            Ok(true) if iteration >= MAX_LOOP_ITERATIONS => Err(format!(
+                "DO_WHILE exceeded max iterations ({MAX_LOOP_ITERATIONS})"
+            )),
+            other => other,
+        };
 
-            if !all_done {
-                self.fail_task(workflow_id, &task_id, "DO_WHILE body tasks timed out")
-                    .await?;
-                return Ok(());
+        let status = match &should_continue {
+            Ok(true) => {
+                output.insert("iteration".into(), (iteration + 1).into());
+                "IN_PROGRESS"
             }
-
-            // Check if any body task failed
-            let failed: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM task WHERE workflow_instance_id = $1 AND reference_task_name = ANY($2) AND status IN ('FAILED', 'TIMED_OUT')",
-            )
-            .bind(workflow_id)
-            .bind(iter_tasks.iter().map(|t| t.task_reference_name.clone()).collect::<Vec<_>>())
-            .fetch_one(db)
-            .await
-            .map_err(|e| EngineError::Database(e.to_string()))?;
-
-            if failed > 0 {
-                self.fail_task(workflow_id, &task_id, "DO_WHILE body task failed")
-                    .await?;
-                return Ok(());
-            }
-
-            // Evaluate loop condition
-            if let Some(condition) = &task_def.loop_condition {
-                // Simple condition: if it references a variable that's falsy, stop
-                // For now: "false" literal or empty string means stop
-                let last_ref = &iter_tasks.last().unwrap().task_reference_name;
-                let last_output: Value = sqlx::query_scalar(
-                    "SELECT COALESCE(output_data, '{}') FROM task WHERE workflow_instance_id = $1 AND reference_task_name = $2 LIMIT 1",
-                )
-                .bind(workflow_id)
-                .bind(last_ref)
-                .fetch_optional(db)
-                .await
-                .map_err(|e| EngineError::Database(e.to_string()))?
-                .unwrap_or(Value::Object(Default::default()));
-
-                let should_continue = evaluate_loop_condition(condition, &last_output, iteration);
-                if !should_continue {
-                    break;
-                }
-            } else {
-                // No condition = run once
-                break;
-            }
-        }
-
-        // Complete the DO_WHILE task
-        let output = serde_json::json!({ "iteration": iteration });
-        let now = Utc::now();
-        let db = self.shards.shard_for(workflow_id);
+            Ok(false) => "COMPLETED",
+            Err(_) => "FAILED",
+        };
         sqlx::query(
-            "UPDATE task SET status = 'COMPLETED', output_data = $2, end_time = $3, update_time = $3 WHERE task_id = $1",
+            "UPDATE task SET status = $2, output_data = $3, reason_for_incompletion = $4, update_time = NOW(), \
+                 end_time = CASE WHEN $2 = 'IN_PROGRESS' THEN NULL ELSE NOW() END \
+             WHERE task_id = $1 AND status = 'IN_PROGRESS' \
+             AND COALESCE((output_data->>'iteration')::bigint, 1) = $5",
         )
-        .bind(&task_id)
-        .bind(&output)
-        .bind(now)
+        .bind(&task.task_id)
+        .bind(status)
+        .bind(Value::Object(output))
+        .bind(should_continue.err())
+        .bind(iteration as i64)
         .execute(db)
         .await
-        .map_err(|e| EngineError::Database(e.to_string()))?;
-
-        tracing::info!(workflow_id = %workflow_id, iterations = iteration, "DO_WHILE completed");
+        .map_err(|e| {
+            tracing::error!(workflow_id = %workflow_id, task_id = %task.task_id, error = %e, "DB error while finishing a DO_WHILE iteration");
+            EngineError::Database(e.to_string())
+        })?;
+        tracing::debug!(workflow_id = %workflow_id, iteration, status, "DO_WHILE iteration finished");
         Ok(())
     }
 
@@ -1180,13 +1214,6 @@ impl WorkflowEngine {
 
         Ok(())
     }
-
-    // ── LAMBDA / INLINE ──────────────────────────────────────────────────
-
-    // LAMBDA — execute an inline expression without an external worker.
-    // The task's `script_expression` or `expression` field contains a simple
-    // JSON expression that is evaluated using the task input. The result is
-    // written as the task output and the task completes immediately.
 
     // ── DYNAMIC ───────────────────────────────────────────────────────
 
@@ -1711,6 +1738,8 @@ impl WorkflowEngine {
 
     // ── LAMBDA / INLINE ──────────────────────────────────────────────────
 
+    /// LAMBDA / INLINE — evaluate an expression on the task input. The task's
+    /// output is `{ "result": ... }`.
     pub(crate) async fn handle_lambda_task(
         &self,
         workflow_id: &str,
@@ -1722,46 +1751,24 @@ impl WorkflowEngine {
             .resolve_task_input(workflow_id, task_def, input)
             .await?;
 
-        let output = if let Some(expr) = &task_def.script_expression {
-            // Try to parse the expression as a JSON value, with variable substitution
-            match serde_json::from_str::<Value>(expr) {
-                Ok(v) => v,
-                Err(_) => {
-                    // If it's not valid JSON, treat it as a simple key lookup from input
-                    task_input
-                        .get(expr)
-                        .cloned()
-                        .unwrap_or(Value::String(expr.clone()))
-                }
+        let result = evaluate_inline(task_def, &task_input).await;
+        let output = match result {
+            Ok(result) => serde_json::json!({ "result": result }),
+            Err(reason) => {
+                return self
+                    .insert_failed_task(workflow_id, task_def, &task_input, seq, &reason)
+                    .await;
             }
-        } else if let Some(expr) = &task_def.expression {
-            match serde_json::from_str::<Value>(expr) {
-                Ok(v) => v,
-                Err(_) => task_input
-                    .get(expr)
-                    .cloned()
-                    .unwrap_or(Value::String(expr.clone())),
-            }
-        } else {
-            // If no expression, pass through input as output
-            task_input.clone()
         };
-
-        let result_output = serde_json::json!({
-            "result": output,
-        });
-
-        let (_task_id, _is_new) = self
-            .insert_task_record(
-                workflow_id,
-                task_def,
-                &task_input,
-                seq,
-                "COMPLETED",
-                &result_output,
-                None,
-            )
-            .await?;
+        self.insert_resolved_task(
+            workflow_id,
+            task_def,
+            &task_input,
+            seq,
+            "COMPLETED",
+            &output,
+        )
+        .await?;
 
         tracing::info!(
             workflow_id = %workflow_id,
@@ -1789,18 +1796,29 @@ impl WorkflowEngine {
         if !raw_str.contains("${") {
             return Ok(raw);
         }
-        let db = self.shards.shard_for(workflow_id);
-        let task_output_rows: Vec<(String, Value)> = sqlx::query_as(
+        let task_outputs = self.task_outputs(workflow_id).await?;
+        Ok(resolve_value(&raw, input, &task_outputs, workflow_id))
+    }
+
+    /// Outputs that expressions can read, by reference name: those of finished
+    /// tasks and of running loops.
+    async fn task_outputs(&self, workflow_id: &str) -> Result<HashMap<String, Value>, EngineError> {
+        let rows: Vec<(String, Value)> = sqlx::query_as(
             "SELECT reference_task_name, output_data FROM task \
              WHERE workflow_instance_id = $1 \
-             AND status IN ('COMPLETED','SKIPPED','COMPLETED_WITH_ERRORS')",
+             AND (status IN ('COMPLETED','SKIPPED','COMPLETED_WITH_ERRORS') \
+                  OR (task_type = 'DO_WHILE' AND status = 'IN_PROGRESS'))",
         )
         .bind(workflow_id)
-        .fetch_all(db)
+        .fetch_all(self.shards.shard_for(workflow_id))
         .await
-        .map_err(|e| EngineError::Database(e.to_string()))?;
-        let task_outputs: HashMap<String, Value> = task_output_rows.into_iter().collect();
-        Ok(resolve_value(&raw, input, &task_outputs, workflow_id))
+        .map_err(|e| {
+            tracing::error!(workflow_id = %workflow_id, error = %e, "DB error fetching task outputs for template resolution");
+            EngineError::Database(e.to_string())
+        })?;
+        let mut outputs = rows.into_iter().collect();
+        add_loop_aliases(&mut outputs);
+        Ok(outputs.into_iter().collect())
     }
 
     /// Walk the parent_workflow_id chain to compute sub-workflow nesting depth.
@@ -1830,6 +1848,37 @@ impl WorkflowEngine {
             }
         }
         Ok(depth)
+    }
+}
+
+/// The result of a LAMBDA or INLINE task. Conductor passes the expression and
+/// `evaluatorType` as input parameters. This engine also accepts them as fields
+/// of the task, where the expression may be plain JSON or the name of an input.
+async fn evaluate_inline(task_def: &WorkflowTask, task_input: &Value) -> Result<Value, String> {
+    let text = |name: &str| task_input.get(name).and_then(Value::as_str);
+
+    if let Some(expression) = task_def
+        .script_expression
+        .as_deref()
+        .or(task_def.expression.as_deref())
+    {
+        if let Ok(value) = serde_json::from_str::<Value>(expression) {
+            return Ok(value);
+        }
+        if let Some(value) = task_input.get(expression) {
+            return Ok(value.clone());
+        }
+        return script::evaluate(expression, task_input).await;
+    }
+
+    let Some(expression) = text("expression").or_else(|| text("scriptExpression")) else {
+        // Without an expression the input is passed through
+        return Ok(task_input.clone());
+    };
+    match text("evaluatorType").unwrap_or("javascript") {
+        "javascript" | "graaljs" => script::evaluate(expression, task_input).await,
+        "value-param" => Ok(task_input.get(expression).cloned().unwrap_or(Value::Null)),
+        other => Err(format!("Unknown evaluator '{other}' in INLINE task")),
     }
 }
 

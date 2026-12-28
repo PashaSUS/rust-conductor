@@ -107,7 +107,7 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
     let ok_str = |desc: &str| {
         ResponseBuilder::new()
             .description(desc)
-            .content("application/json", str_content())
+            .content("text/plain", str_content())
             .build()
     };
     let ok_str_arr = |desc: &str| {
@@ -216,8 +216,10 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
                     OperationBuilder::new()
                         .tags(Some(tag("metadata")))
                         .summary(Some("Register a workflow definition"))
-                        .description(Some("Creates or updates a workflow definition. Returns the registered WorkflowDef."))
+                        .description(Some("Creates a workflow definition. An existing name and version is a 409, unless overwrite=true replaces it. Returns the registered WorkflowDef."))
                         .operation_id(Some("registerWorkflowDef"))
+                        .parameter(query_param("overwrite", "Replace an existing definition (default: false)"))
+                        .response("409", conflict())
                         .request_body(Some(ref_body("WorkflowDef")))
                         .response("200", ok_ref("WorkflowDef", "The registered WorkflowDef"))
                         .build(),
@@ -388,6 +390,7 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
                         .parameter(query_param("status", "Workflow status filter (RUNNING, COMPLETED, FAILED, etc.)"))
                         .parameter(query_param("workflowType", "Workflow type/name filter"))
                         .parameter(query_param("freeText", "Free text search across name, ID, correlationId"))
+                        .parameter(query_param("query", "Search expression, such as workflowType IN (a,b) AND status = FAILED"))
                         .parameter(query_param("start", "Pagination offset (default: 0)"))
                         .parameter(query_param("size", "Page size (default: 100)"))
                         .response("200", ok_ref("SearchResultWorkflowSummary", "Search results with totalHits and WorkflowSummary array"))
@@ -425,6 +428,7 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
                         .description(Some("Returns the full workflow execution including all tasks"))
                         .operation_id(Some("getWorkflow"))
                         .parameter(path_param("workflowId", "Workflow instance ID"))
+                        .parameter(query_param("includeTasks", "Include the tasks (default: true)"))
                         .response("200", ok_ref("Workflow", "Workflow object with tasks"))
                         .response("404", not_found())
                         .build(),
@@ -561,7 +565,7 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
                         .operation_id(Some("rerunWorkflow"))
                         .parameter(path_param("workflowId", "Workflow instance ID"))
                         .request_body(Some(ref_body("RerunWorkflowRequest")))
-                        .response("200", ok_str("New workflow ID (string)"))
+                        .response("200", ok_json("New workflow ID (string)"))
                         .response("404", not_found())
                         .build(),
                 )
@@ -760,6 +764,7 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
                         .parameter(query_param("taskType", "Filter by task type"))
                         .parameter(query_param("status", "Filter by task status"))
                         .parameter(query_param("freeText", "Free text search"))
+                        .parameter(query_param("query", "Search expression, such as taskDefName = a AND status = FAILED"))
                         .parameter(query_param("start", "Pagination offset (default: 0)"))
                         .parameter(query_param("size", "Page size (default: 100)"))
                         .response("200", ok_ref("SearchResultTaskSummary", "Search results with totalHits and TaskSummary array"))
@@ -993,7 +998,7 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
                         .description(Some("Appends a log entry to the task's execution log"))
                         .operation_id(Some("addTaskLog"))
                         .parameter(path_param("taskId", "Task instance ID"))
-                        .request_body(Some(ref_body("TaskExecLog")))
+                        .request_body(Some(RequestBodyBuilder::new().content("text/plain", str_content()).build()))
                         .response("200", ok())
                         .build(),
                 )
@@ -1374,8 +1379,207 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
                 )
                 .build(),
         )
-
-        .build();
+    ;
+    // Smaller operations: method, path, tag, summary, query parameters, body, response.
+    let search = &["start", "size", "freeText", "query"][..];
+    let ids = || Some(str_arr_body());
+    let paths = [
+        (
+            HttpMethod::Get,
+            "/api/health",
+            "health",
+            "Health check",
+            &[][..],
+            None,
+            ok_ref("HealthCheckStatus", "Health status"),
+        ),
+        (
+            HttpMethod::Get,
+            "/api/metadata/workflow/names",
+            "metadata",
+            "List workflow names",
+            &[],
+            None,
+            ok_str_arr("Names"),
+        ),
+        (
+            HttpMethod::Get,
+            "/api/metadata/workflow/names-and-versions",
+            "metadata",
+            "List names with their versions",
+            &[],
+            None,
+            ok_json("Map of name to versions"),
+        ),
+        (
+            HttpMethod::Get,
+            "/api/metadata/workflow/latest-versions",
+            "metadata",
+            "List the latest version of every definition",
+            &[],
+            None,
+            ok_arr_ref("WorkflowDef", "Definitions"),
+        ),
+        (
+            HttpMethod::Get,
+            "/api/metadata/workflow/{name}/versions",
+            "metadata",
+            "List the versions of a workflow",
+            &[],
+            None,
+            ok_json("Name, version and times of each version"),
+        ),
+        (
+            HttpMethod::Post,
+            "/api/metadata/workflow/validate",
+            "metadata",
+            "Validate a definition without registering it",
+            &[],
+            Some(ref_body("WorkflowDef")),
+            ok_json("Validation result"),
+        ),
+        (
+            HttpMethod::Get,
+            "/api/workflow/search-v2",
+            "workflow",
+            "Search workflows, returning whole workflows",
+            search,
+            None,
+            ok_json("Search results with Workflow objects"),
+        ),
+        (
+            HttpMethod::Get,
+            "/api/workflow/{name}/correlated/{correlationId}",
+            "workflow",
+            "Get workflows by correlation id",
+            &["includeClosed", "includeTasks"],
+            None,
+            ok_arr_ref("Workflow", "Workflows"),
+        ),
+        (
+            HttpMethod::Post,
+            "/api/workflow/{name}/correlated",
+            "workflow",
+            "Get workflows by several correlation ids",
+            &["includeClosed", "includeTasks"],
+            ids(),
+            ok_json("Map of correlation id to workflows"),
+        ),
+        (
+            HttpMethod::Get,
+            "/api/workflow/{workflowId}/tasks",
+            "workflow",
+            "Get the tasks of a workflow",
+            &["start", "count", "status"],
+            None,
+            ok_json("Search results with tasks"),
+        ),
+        (
+            HttpMethod::Delete,
+            "/api/workflow/{workflowId}/terminate-remove",
+            "workflow",
+            "Terminate and remove a workflow",
+            &["reason", "archiveWorkflow"],
+            None,
+            ok(),
+        ),
+        (
+            HttpMethod::Put,
+            "/api/workflow/decide/{workflowId}",
+            "workflow",
+            "Evaluate a workflow now",
+            &[],
+            None,
+            ok(),
+        ),
+        (
+            HttpMethod::Delete,
+            "/api/workflow/bulk/remove",
+            "workflow-bulk",
+            "Remove workflows",
+            &["archiveWorkflow"],
+            ids(),
+            ok_ref("BulkResponse", "Results"),
+        ),
+        (
+            HttpMethod::Delete,
+            "/api/workflow/bulk/terminate-remove",
+            "workflow-bulk",
+            "Terminate and remove workflows",
+            &["reason", "archiveWorkflow"],
+            ids(),
+            ok_ref("BulkResponse", "Results"),
+        ),
+        (
+            HttpMethod::Post,
+            "/api/workflow/bulk/search",
+            "workflow-bulk",
+            "Get workflows by id",
+            &["includeTasks"],
+            ids(),
+            ok_json("Workflows, and an error for each missing id"),
+        ),
+        (
+            HttpMethod::Post,
+            "/api/tasks/update-v2",
+            "tasks",
+            "Update a task and poll the next one; 204 when none is waiting",
+            &[],
+            Some(ref_body("TaskUpdateRequest")),
+            ok_ref("PollTask", "The next task"),
+        ),
+        (
+            HttpMethod::Get,
+            "/api/tasks/search-v2",
+            "tasks",
+            "Search tasks, returning whole tasks",
+            search,
+            None,
+            ok_json("Search results with tasks"),
+        ),
+        (
+            HttpMethod::Get,
+            "/api/tasks/queue/size",
+            "tasks",
+            "Get the size of one queue",
+            &["taskType", "domain"],
+            None,
+            ok_int("Number of waiting tasks"),
+        ),
+        (
+            HttpMethod::Post,
+            "/api/tasks/queue/requeue/{taskType}",
+            "tasks",
+            "Requeue waiting tasks",
+            &[],
+            None,
+            ok_str("Number of requeued tasks"),
+        ),
+    ]
+    .into_iter()
+    .fold(
+        paths,
+        |paths, (method, path, group, summary, query, body, response)| {
+            let mut operation = OperationBuilder::new()
+                .tags(Some(tag(group)))
+                .summary(Some(summary))
+                .request_body(body)
+                .response("200", response);
+            for part in path.split('/').filter_map(|p| p.strip_prefix('{')) {
+                operation = operation.parameter(path_param(part.trim_end_matches('}'), ""));
+            }
+            for name in query {
+                operation = operation.parameter(query_param(name, ""));
+            }
+            paths.path(
+                path,
+                PathItemBuilder::new()
+                    .operation(method, operation.build())
+                    .build(),
+            )
+        },
+    )
+    .build();
 
     let components = ComponentsBuilder::new()
         // ── Enums ──

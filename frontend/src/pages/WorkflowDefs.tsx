@@ -11,12 +11,13 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Plus, Trash2, Eye, Play, Copy, Search, History, Pencil } from "lucide-react";
+import { Plus, Trash2, Eye, Play, Copy, Search, History, Pencil, Workflow } from "lucide-react";
 import WorkflowBuilder from "@/components/WorkflowBuilder";
 import { StartWorkflowDialog } from "@/components/StartWorkflowDialog";
 import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { CopyButton } from "@/components/CopyButton";
 import { VersionHistoryDialog } from "@/components/VersionHistoryDialog";
+import { WorkflowDefDiagramDialog } from "@/components/WorkflowDefDiagramDialog";
 import { useThemeText } from "@/components/ThemeContext";
 
 export default function WorkflowDefs() {
@@ -24,6 +25,7 @@ export default function WorkflowDefs() {
   const navigate = useNavigate();
   const t = useThemeText();
   const [viewDef, setViewDef] = useState<WorkflowDef | null>(null);
+  const [diagramDef, setDiagramDef] = useState<WorkflowDef | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [editDef, setEditDef] = useState<WorkflowDef | null>(null);
   const [startDef, setStartDef] = useState<WorkflowDef | null>(null);
@@ -172,6 +174,9 @@ export default function WorkflowDefs() {
                         <Button variant="ghost" size="icon" onClick={() => setStartDef(def)} title={t.startExecution}>
                           <Play className="h-3 w-3" />
                         </Button>
+                        <Button variant="ghost" size="icon" onClick={() => setDiagramDef(def)} title={t.diagram}>
+                          <Workflow className="h-3 w-3" />
+                        </Button>
                         <Button variant="ghost" size="icon" onClick={() => setViewDef(def)} title={t.viewJson}>
                           <Eye className="h-3 w-3" />
                         </Button>
@@ -252,6 +257,9 @@ export default function WorkflowDefs() {
         onOpenChange={(open) => { if (!open) setStartDef(null); }}
         preselectedDef={startDef ?? undefined}
       />
+
+      {/* Diagram dialog */}
+      {diagramDef && <WorkflowDefDiagramDialog def={diagramDef} onClose={() => setDiagramDef(null)} />}
 
       {/* View dialog */}
       <Dialog open={!!viewDef} onOpenChange={() => setViewDef(null)}>

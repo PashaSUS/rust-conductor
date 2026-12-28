@@ -151,7 +151,15 @@ impl pb::task_service_server::TaskService for OfficialTaskServiceImpl {
         let req = request.into_inner();
         let result = self
             .engine
-            .search_tasks(None, None, None, opt(&req.free_text), req.start, req.size)
+            .search_tasks(
+                None,
+                None,
+                None,
+                opt(&req.free_text),
+                opt(&req.query),
+                req.start,
+                req.size,
+            )
             .await
             .map_err(engine_err_to_status)?;
         Ok(Response::new(pb::OfSearchTasksResponse {

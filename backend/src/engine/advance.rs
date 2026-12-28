@@ -4,9 +4,52 @@ use chrono::Utc;
 use serde_json::Value;
 
 use super::error::EngineError;
+use super::execution::may_finish_at_once;
+use super::expression::{add_loop_aliases, loop_body, loop_iteration, resolve_output_parameters};
 use super::{WorkflowEngine, is_task_failed, is_task_terminal};
 use crate::models::*;
 use deadpool_redis::redis;
+
+/// What walking a sequence of definition tasks led to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Progress {
+    /// Every task in the sequence is finished.
+    Done,
+    /// Something outside the engine has to happen first, or the workflow ended.
+    Waiting,
+    /// Tasks were scheduled that may already be finished: load them and look again.
+    Changed,
+}
+
+/// Seconds an advance lock survives without renewal, in case its holder dies.
+const ADVANCE_LOCK_TTL_SECS: u32 = 30;
+
+/// Take the lock, or leave the dirty flag for its holder. Returns 1 when taken.
+/// KEYS: lock, dirty. ARGV: token, lock TTL.
+const ADVANCE_ACQUIRE: &str = r#"
+    if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then
+        redis.call('DEL', KEYS[2])
+        return 1
+    end
+    redis.call('SET', KEYS[2], '1', 'EX', 60)
+    return 0
+"#;
+
+/// Release the lock, unless the dirty flag was set: then clear the flag, renew
+/// the lock and return 1, so that the holder advances again.
+/// KEYS: lock, dirty. ARGV: token, lock TTL.
+const ADVANCE_RELEASE: &str = r#"
+    local holder = redis.call('GET', KEYS[1])
+    if holder and holder ~= ARGV[1] then
+        return 0
+    end
+    if redis.call('DEL', KEYS[2]) == 1 then
+        redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+        return 1
+    end
+    redis.call('DEL', KEYS[1])
+    return 0
+"#;
 
 impl WorkflowEngine {
     pub(crate) async fn advance_workflow(&self, workflow_id: &str) -> Result<(), EngineError> {
@@ -20,114 +63,97 @@ impl WorkflowEngine {
         // exhausts the pool under high load (observed as
         // "Timeout occurred while waiting for a slot to become available").
         //
-        // Instead: acquire → SET NX → drop. Do the work. Acquire again → DEL.
+        // Instead: acquire → take lock → drop. Do the work. Acquire again → release.
         //
         // CONCURRENCY CORRECTNESS: a naive "skip if held" misses updates
         // committed by other callers between our snapshot read and lock
         // release. Concretely: branch A completes → acquires lock → reads
         // workflow → B is still IN_PROGRESS → JOIN check fails → returns.
         // Meanwhile B completes and tries to advance, but the lock is still
-        // held → skipped → JOIN is never re-evaluated and the workflow
-        // hangs until the sweeper rescues it.
+        // held → skipped → JOIN is never re-evaluated and the workflow hangs.
         //
-        // Fix: skipped callers SET a "dirty" flag. The lock holder clears
-        // the flag before running inner; after inner finishes, if dirty was
-        // set during the run we loop and run inner again. This is the
-        // canonical "leader-with-recheck" pattern.
+        // So a skipped caller leaves a "dirty" flag, and the holder advances
+        // again when it finds one. Both steps must be atomic, hence the scripts:
+        // a flag set after the holder's last look, or after it released the
+        // lock, would be seen by nobody.
         let lock_key = format!("conductor:advance_lock:{}", workflow_id);
         let dirty_key = format!("conductor:advance_dirty:{}", workflow_id);
-        let pool = self.redis.pool_for_key(workflow_id);
+        let token = uuid::Uuid::new_v4().to_string();
 
-        let acquired = {
-            let mut conn = pool.get().await.map_err(|e| {
-                tracing::warn!(workflow_id = %workflow_id, error = %e, "Redis conn failed for advance lock; skipping this advance round");
-                EngineError::Redis(e.to_string())
-            })?;
-            let acquired: Option<String> = redis::cmd("SET")
-                .arg(&lock_key)
-                .arg("1")
-                .arg("NX")
-                .arg("EX")
-                .arg(30_u32)
-                .query_async(&mut *conn)
-                .await
-                .unwrap_or(None);
-            if acquired.is_none() {
-                // Could not acquire — flag the workflow dirty so the
-                // current holder will re-run inner before releasing.
-                let _: Result<(), _> = redis::cmd("SET")
-                    .arg(&dirty_key)
-                    .arg("1")
-                    .arg("EX")
-                    .arg(60_u32)
-                    .query_async(&mut *conn)
-                    .await;
-            }
-            acquired
-        };
-
-        if acquired.is_none() {
+        if !self
+            .advance_lock_step(ADVANCE_ACQUIRE, workflow_id, &lock_key, &dirty_key, &token)
+            .await?
+        {
             tracing::debug!(workflow_id = %workflow_id, "advance_workflow skipped — lock held by another caller; flagged dirty");
             return Ok(());
         }
 
-        // Loop: run inner; if any caller flagged dirty during the run,
-        // clear and run again. Bound the number of iterations to avoid
-        // pathological infinite loops under sustained contention.
-        let mut result: Result<(), EngineError> = Ok(());
-        for _ in 0..8 {
-            // Clear dirty flag *before* running inner so any flag set
-            // during this run causes a re-loop.
-            if let Ok(mut conn) = pool.get().await {
-                let _: Result<(), _> = redis::cmd("DEL")
-                    .arg(&dirty_key)
-                    .query_async(&mut *conn)
-                    .await;
+        // Every extra round uses up a flag left by another caller, so this ends
+        // when the callers do. A failed round is repeated for them as well.
+        loop {
+            let result = self.advance_workflow_inner(workflow_id).await;
+            match self
+                .advance_lock_step(ADVANCE_RELEASE, workflow_id, &lock_key, &dirty_key, &token)
+                .await
+            {
+                Ok(true) => {
+                    tracing::debug!(workflow_id = %workflow_id, "advance_workflow re-running due to dirty flag");
+                }
+                Ok(false) => return result,
+                Err(e) => {
+                    // The lock expires on its own; the sweeper picks up a missed flag.
+                    tracing::warn!(workflow_id = %workflow_id, error = %e, "Could not release advance lock; it will expire");
+                    return result;
+                }
             }
-
-            result = self.advance_workflow_inner(workflow_id).await;
-            if result.is_err() {
-                break;
-            }
-
-            // Was anything flagged during the inner run?
-            let dirty: Option<String> = if let Ok(mut conn) = pool.get().await {
-                redis::cmd("GET")
-                    .arg(&dirty_key)
-                    .query_async(&mut *conn)
-                    .await
-                    .unwrap_or(None)
-            } else {
-                None
-            };
-            if dirty.is_none() {
-                break;
-            }
-            tracing::debug!(workflow_id = %workflow_id, "advance_workflow re-running due to dirty flag");
         }
+    }
 
-        // Release lock with a fresh, short-lived connection. Failure to release
-        // is non-fatal — the 30s TTL guarantees forward progress.
-        if let Ok(mut conn) = pool.get().await {
-            let _: Result<(), _> = redis::cmd("DEL")
-                .arg(&lock_key)
-                .query_async(&mut *conn)
-                .await;
-        } else {
-            tracing::debug!(workflow_id = %workflow_id, "Could not acquire Redis to DEL advance lock; will expire via TTL");
-        }
-
-        result
+    /// Runs one of the advance lock scripts on a short-lived connection.
+    async fn advance_lock_step(
+        &self,
+        script: &str,
+        workflow_id: &str,
+        lock_key: &str,
+        dirty_key: &str,
+        token: &str,
+    ) -> Result<bool, EngineError> {
+        let redis_err = |e: String| {
+            tracing::warn!(workflow_id = %workflow_id, error = %e, "Redis failed for advance lock");
+            EngineError::Redis(e)
+        };
+        let mut conn = self
+            .redis
+            .pool_for_key(workflow_id)
+            .get()
+            .await
+            .map_err(|e| redis_err(e.to_string()))?;
+        let answer: i64 = redis::cmd("EVAL")
+            .arg(script)
+            .arg(2)
+            .arg(lock_key)
+            .arg(dirty_key)
+            .arg(token)
+            .arg(ADVANCE_LOCK_TTL_SECS)
+            .query_async(&mut *conn)
+            .await
+            .map_err(|e| redis_err(e.to_string()))?;
+        Ok(answer == 1)
     }
 
     async fn advance_workflow_inner(&self, workflow_id: &str) -> Result<(), EngineError> {
+        while self.advance_workflow_once(workflow_id).await? == Progress::Changed {}
+        Ok(())
+    }
+
+    async fn advance_workflow_once(&self, workflow_id: &str) -> Result<Progress, EngineError> {
         let wf = self.get_workflow(workflow_id).await?;
         if wf.status != WorkflowStatus::Running {
-            return Ok(());
+            return Ok(Progress::Waiting);
         }
         let Some(def) = &wf.workflow_definition else {
             tracing::error!(workflow_id = %workflow_id, "advance_workflow called but workflow has no embedded definition");
-            return Ok(());
+            return Ok(Progress::Waiting);
         };
 
         let task_map: HashMap<String, &TaskResult> = wf
@@ -138,11 +164,11 @@ impl WorkflowEngine {
 
         let next_seq = wf.tasks.iter().map(|t| t.seq).max().unwrap_or(-1) + 1;
 
-        let all_done = self
+        let progress = self
             .evaluate_and_schedule(workflow_id, &def.tasks, &task_map, &wf.input, next_seq)
             .await?;
 
-        if all_done {
+        if progress == Progress::Done {
             let db = self.shards.shard_for(workflow_id);
 
             let wf_status: String = sqlx::query_scalar(
@@ -157,20 +183,10 @@ impl WorkflowEngine {
             })?;
 
             if wf_status != "RUNNING" {
-                return Ok(());
+                return Ok(Progress::Waiting);
             }
 
-            let output: Value = sqlx::query_scalar(
-                "SELECT COALESCE(output_data, '{}') FROM task WHERE workflow_instance_id = $1 ORDER BY seq DESC LIMIT 1",
-            )
-            .bind(workflow_id)
-            .fetch_optional(db)
-            .await
-            .map_err(|e| {
-                tracing::error!(workflow_id = %workflow_id, error = %e, "Failed to read final task output for workflow completion");
-                EngineError::Database(e.to_string())
-            })?
-            .unwrap_or(Value::Object(Default::default()));
+            let output = self.workflow_output(&wf, def).await?;
 
             let now = Utc::now();
             sqlx::query(
@@ -197,11 +213,70 @@ impl WorkflowEngine {
                 .await?;
         }
 
-        Ok(())
+        Ok(progress)
+    }
+
+    /// Output of a completed workflow: the definition's `outputParameters`, or
+    /// the last task's output when it declares none.
+    async fn workflow_output(
+        &self,
+        wf: &Workflow,
+        def: &WorkflowDef,
+    ) -> Result<Value, EngineError> {
+        let workflow_id = &wf.workflow_id;
+        let db = self.shards.shard_for(workflow_id);
+        let db_err = |e: sqlx::Error| {
+            tracing::error!(workflow_id = %workflow_id, error = %e, "Failed to read task outputs for workflow completion");
+            EngineError::Database(e.to_string())
+        };
+
+        if def.output_parameters.is_empty() {
+            let last: Option<Value> = sqlx::query_scalar(
+                "SELECT COALESCE(output_data, '{}') FROM task WHERE workflow_instance_id = $1 ORDER BY seq DESC, retry_count DESC LIMIT 1",
+            )
+            .bind(workflow_id)
+            .fetch_optional(db)
+            .await
+            .map_err(db_err)?;
+            return Ok(last.unwrap_or(Value::Object(Default::default())));
+        }
+
+        // Read again: this advance may have completed tasks after loading `wf`.
+        // The last attempt of a retried task comes last.
+        let tasks: Vec<(String, String, Value, Value)> = sqlx::query_as(
+            "SELECT reference_task_name, status, input_data, output_data FROM task \
+             WHERE workflow_instance_id = $1 ORDER BY seq, retry_count",
+        )
+        .bind(workflow_id)
+        .fetch_all(db)
+        .await
+        .map_err(db_err)?;
+
+        let mut context = serde_json::Map::new();
+        for (reference_name, status, input, output) in tasks {
+            context.insert(
+                reference_name,
+                serde_json::json!({ "status": status, "input": input, "output": output }),
+            );
+        }
+        add_loop_aliases(&mut context);
+        context.insert(
+            "workflow".to_string(),
+            serde_json::json!({
+                "workflowId": workflow_id,
+                "correlationId": wf.correlation_id,
+                "input": wf.input,
+                "variables": wf.variables,
+            }),
+        );
+        Ok(resolve_output_parameters(
+            &def.output_parameters,
+            &Value::Object(context),
+        ))
     }
 
     /// Recursively walk a sequence of definition tasks and schedule whatever
-    /// comes next. Returns `true` when every task in the sequence is terminal.
+    /// comes next.
     async fn evaluate_and_schedule(
         &self,
         workflow_id: &str,
@@ -209,12 +284,27 @@ impl WorkflowEngine {
         task_map: &HashMap<String, &TaskResult>,
         input: &Value,
         seq: i32,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<Progress, EngineError> {
         for (idx, task_def) in def_tasks.iter().enumerate() {
             let ref_name = &task_def.task_reference_name;
 
             match task_map.get(ref_name.as_str()) {
                 Some(task) if is_task_terminal(&task.status) => {
+                    // Once the next task exists, an optional failure is settled.
+                    let moved_on = def_tasks
+                        .get(idx + 1)
+                        .is_some_and(|next| task_map.contains_key(&next.task_reference_name));
+                    if is_task_failed(&task.status)
+                        && !moved_on
+                        && self.retry_failed_task(workflow_id, &task.task_id).await?
+                    {
+                        return Ok(Progress::Waiting);
+                    }
+
+                    if is_task_failed(&task.status) && task_def.optional {
+                        self.settle_optional_failure(workflow_id, &task.task_id)
+                            .await?;
+                    }
                     if is_task_failed(&task.status) && !task_def.optional {
                         let wf_status = if task.status == TaskStatus::TimedOut {
                             "TIMED_OUT"
@@ -238,24 +328,33 @@ impl WorkflowEngine {
                             wf_status,
                         )
                         .await?;
-                        return Ok(true);
+                        return Ok(Progress::Waiting);
                     }
 
                     match task_def.task_type.as_str() {
                         "FORK_JOIN" | "FORK" => {
+                            // Every branch moves on by itself, so look at all of them.
+                            let mut progress = Progress::Done;
                             for branch in &task_def.fork_tasks {
-                                let branch_done = Box::pin(self.evaluate_and_schedule(
+                                match Box::pin(self.evaluate_and_schedule(
                                     workflow_id,
                                     branch,
                                     task_map,
                                     input,
                                     seq,
                                 ))
-                                .await?;
-
-                                if !branch_done {
-                                    return Ok(false);
+                                .await?
+                                {
+                                    Progress::Done => {}
+                                    Progress::Changed => progress = Progress::Changed,
+                                    Progress::Waiting if progress == Progress::Done => {
+                                        progress = Progress::Waiting;
+                                    }
+                                    Progress::Waiting => {}
                                 }
+                            }
+                            if progress != Progress::Done {
+                                return Ok(progress);
                             }
                             continue;
                         }
@@ -269,7 +368,7 @@ impl WorkflowEngine {
                                 .decision_cases
                                 .get(selected)
                                 .unwrap_or(&task_def.default_case);
-                            let branch_done = Box::pin(self.evaluate_and_schedule(
+                            let progress = Box::pin(self.evaluate_and_schedule(
                                 workflow_id,
                                 branch,
                                 task_map,
@@ -277,8 +376,8 @@ impl WorkflowEngine {
                                 seq,
                             ))
                             .await?;
-                            if !branch_done {
-                                return Ok(false);
+                            if progress != Progress::Done {
+                                return Ok(progress);
                             }
                             continue;
                         }
@@ -297,6 +396,26 @@ impl WorkflowEngine {
                                 self.complete_task_by_id(workflow_id, &task.task_id).await?;
                                 continue;
                             }
+                        }
+                        "DO_WHILE" => {
+                            let iteration = loop_iteration(&task.output_data);
+                            let body = loop_body(task_def, iteration);
+                            let progress = Box::pin(self.evaluate_and_schedule(
+                                workflow_id,
+                                &body,
+                                task_map,
+                                input,
+                                seq,
+                            ))
+                            .await?;
+                            if progress != Progress::Done {
+                                return Ok(progress);
+                            }
+                            // Look again either way, for the next iteration or
+                            // for the task after the loop.
+                            self.finish_loop_iteration(workflow_id, task_def, task, input)
+                                .await?;
+                            return Ok(Progress::Changed);
                         }
                         "SUB_WORKFLOW" => {
                             if let Some(sub_id) = &task.sub_workflow_id {
@@ -327,22 +446,26 @@ impl WorkflowEngine {
                                                 "Sub-workflow ended with non-success status",
                                             )
                                             .await?;
-                                            if !task_def.optional {
-                                                let wf_status = match sub_wf.status {
-                                                    WorkflowStatus::TimedOut => "TIMED_OUT",
-                                                    _ => "FAILED",
-                                                };
-                                                self.fail_workflow(
-                                                    workflow_id,
-                                                    Some(&format!(
-                                                        "Sub-workflow {} ended with status {:?}",
-                                                        sub_id, sub_wf.status
-                                                    )),
-                                                    wf_status,
-                                                )
-                                                .await?;
+                                            if self
+                                                .settle_optional_failure(workflow_id, &task.task_id)
+                                                .await?
+                                            {
+                                                continue;
                                             }
-                                            return Ok(true);
+                                            let wf_status = match sub_wf.status {
+                                                WorkflowStatus::TimedOut => "TIMED_OUT",
+                                                _ => "FAILED",
+                                            };
+                                            self.fail_workflow(
+                                                workflow_id,
+                                                Some(&format!(
+                                                    "Sub-workflow {} ended with status {:?}",
+                                                    sub_id, sub_wf.status
+                                                )),
+                                                wf_status,
+                                            )
+                                            .await?;
+                                            return Ok(Progress::Waiting);
                                         }
                                         _ => {}
                                     },
@@ -359,24 +482,23 @@ impl WorkflowEngine {
                         }
                         _ => {}
                     }
-                    return Ok(false);
+                    return Ok(Progress::Waiting);
                 }
 
                 None => {
                     self.schedule_tasks(workflow_id, &def_tasks[idx..], input, seq)
                         .await?;
 
-                    match task_def.task_type.as_str() {
-                        "FORK_JOIN" | "FORK" | "DECISION" | "SWITCH" => {
-                            return Ok(false);
-                        }
-                        _ => return Ok(false),
-                    }
+                    return Ok(if may_finish_at_once(task_def) {
+                        Progress::Changed
+                    } else {
+                        Progress::Waiting
+                    });
                 }
             }
         }
 
-        Ok(true)
+        Ok(Progress::Done)
     }
 
     /// Complete a SUB_WORKFLOW task with the child workflow's output.
@@ -563,7 +685,7 @@ impl WorkflowEngine {
         let now = Utc::now();
 
         sqlx::query(
-            &format!("UPDATE workflow SET status = '{safe_status}', end_time = $2, update_time = $2, reason_for_incompletion = $3 WHERE workflow_id = $1 AND status = 'RUNNING'"),
+            sqlx::AssertSqlSafe(format!("UPDATE workflow SET status = '{safe_status}', end_time = $2, update_time = $2, reason_for_incompletion = $3 WHERE workflow_id = $1 AND status = 'RUNNING'")),
         )
         .bind(workflow_id)
         .bind(now)
@@ -614,7 +736,14 @@ impl WorkflowEngine {
                 reason.unwrap_or("Sub-workflow failed"),
             )
             .await?;
-            Box::pin(self.fail_workflow(&parent_wf_id, reason, terminal_status)).await?;
+            if self
+                .settle_optional_failure(&parent_wf_id, &parent_task_id)
+                .await?
+            {
+                Box::pin(self.advance_workflow(&parent_wf_id)).await?;
+            } else {
+                Box::pin(self.fail_workflow(&parent_wf_id, reason, terminal_status)).await?;
+            }
         }
 
         self.trigger_failure_workflow(workflow_id, reason).await?;

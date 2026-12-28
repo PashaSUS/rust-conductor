@@ -17,7 +17,7 @@ impl WorkflowEngine {
             //    individually so a single Kafka failure doesn't block the rest.
             let orphans = sqlx::query_as::<_, OrphanedTaskRow>(
                 "SELECT task_id, task_def_name, workflow_instance_id, domain FROM task \
-                 WHERE status = 'SCHEDULED' \
+                 WHERE status = 'SCHEDULED' AND enqueue_at IS NULL \
                    AND task_type NOT IN ('FORK','FORK_JOIN','JOIN','DECISION','SWITCH','SUB_WORKFLOW','DO_WHILE','TERMINATE','SET_VARIABLE','WAIT','LAMBDA','INLINE','EVENT','MAP','WAIT_FOR_SIGNAL','DYNAMIC','DYNAMIC_FORK_JOIN','FORK_JOIN_DYNAMIC') \
                    AND scheduled_time < NOW() - INTERVAL '30 seconds'",
             )
@@ -64,13 +64,13 @@ impl WorkflowEngine {
 
             // 2. Time out stale IN_PROGRESS *worker* tasks and collect affected workflows
             let now = Utc::now();
-            let timed_out_workflows: Vec<(String,)> = sqlx::query_as(
+            let timed_out: Vec<(String, String)> = sqlx::query_as(
                 "UPDATE task SET status = 'TIMED_OUT', end_time = $1, update_time = $1, \
                  reason_for_incompletion = 'Task timed out (sweep)' \
                  WHERE status = 'IN_PROGRESS' \
                    AND task_type NOT IN ('FORK','FORK_JOIN','JOIN','DECISION','SWITCH','SUB_WORKFLOW','DO_WHILE','TERMINATE','SET_VARIABLE','WAIT','LAMBDA','INLINE','EVENT','MAP','WAIT_FOR_SIGNAL','DYNAMIC','DYNAMIC_FORK_JOIN','FORK_JOIN_DYNAMIC') \
                    AND start_time < NOW() - INTERVAL '10 minutes' \
-                 RETURNING workflow_instance_id",
+                 RETURNING task_id, workflow_instance_id",
             )
             .bind(now)
             .fetch_all(shard)
@@ -80,20 +80,14 @@ impl WorkflowEngine {
                 EngineError::Database(e.to_string())
             })?;
 
-            if !timed_out_workflows.is_empty() {
-                tracing::error!(
-                    count = timed_out_workflows.len(),
-                    "Timed out stale IN_PROGRESS tasks"
-                );
+            if !timed_out.is_empty() {
+                tracing::error!(count = timed_out.len(), "Timed out stale IN_PROGRESS tasks");
 
-                // Advance each affected workflow so it detects the timed-out task
-                // and either fails the workflow or proceeds (if the task was optional).
-                let mut seen = std::collections::HashSet::new();
-                for (wf_id,) in &timed_out_workflows {
-                    if seen.insert(wf_id.clone())
-                        && let Err(e) = self.advance_workflow(wf_id).await
-                    {
-                        tracing::error!(workflow_id = %wf_id, error = %e, "Sweep advance after timeout failed");
+                // Retry each timed-out task. When it has no retries left, advance the
+                // workflow so it fails or proceeds (if the task was optional).
+                for (task_id, wf_id) in &timed_out {
+                    if let Err(e) = self.retry_or_advance(wf_id, task_id).await {
+                        tracing::error!(workflow_id = %wf_id, task_id = %task_id, error = %e, "Sweep retry or advance after timeout failed");
                     }
                 }
             }
@@ -136,7 +130,8 @@ impl WorkflowEngine {
                 }
             }
 
-            // 4. Detect RUNNING workflows with zero non-terminal tasks (orphans).
+            // 4. Detect RUNNING workflows with no pending task other than a JOIN or
+            //    DO_WHILE, which only wait for tasks that are already finished.
             //    These got stuck because schedule_tasks failed after the workflow
             //    row was created, or because all tasks completed but
             //    advance_workflow was never triggered.
@@ -148,6 +143,7 @@ impl WorkflowEngine {
                      SELECT 1 FROM task t \
                      WHERE t.workflow_instance_id = w.workflow_id \
                        AND t.status IN ('SCHEDULED','IN_PROGRESS') \
+                       AND t.task_type NOT IN ('JOIN', 'DO_WHILE') \
                    )",
             )
             .fetch_all(shard)
@@ -166,11 +162,12 @@ impl WorkflowEngine {
 
             // 5. Safety net: RUNNING workflows with a non-optional FAILED task
             //    that somehow wasn't caught by advance_workflow (e.g. the
-            //    advance returned Ok(false) before the fix).
+            //    advance returned Ok(false) before the fix). Attempts replaced by
+            //    a retry are not failures of the workflow.
             let failed_task_workflows: Vec<(String,)> = sqlx::query_as(
                 "SELECT DISTINCT t.workflow_instance_id FROM task t \
                  JOIN workflow w ON w.workflow_id = t.workflow_instance_id \
-                 WHERE t.status IN ('FAILED','TIMED_OUT') \
+                 WHERE t.status IN ('FAILED','TIMED_OUT') AND NOT t.retried \
                    AND w.status = 'RUNNING' \
                    AND t.update_time < NOW() - INTERVAL '30 seconds'",
             )
@@ -224,7 +221,6 @@ impl WorkflowEngine {
                     count = heartbeat_timed_out.len(),
                     "Found tasks with expired heartbeat, timing out"
                 );
-                let mut hb_seen = std::collections::HashSet::new();
                 for (task_id, wf_id) in &heartbeat_timed_out {
                     let _ = sqlx::query(
                         "UPDATE task SET status = 'TIMED_OUT', end_time = $2, update_time = $2, \
@@ -236,10 +232,8 @@ impl WorkflowEngine {
                     .execute(shard)
                     .await;
 
-                    if hb_seen.insert(wf_id.clone()) {
-                        if let Err(e) = self.advance_workflow(wf_id).await {
-                            tracing::error!(workflow_id = %wf_id, error = %e, "Sweep advance after heartbeat timeout failed");
-                        }
+                    if let Err(e) = self.retry_or_advance(wf_id, task_id).await {
+                        tracing::error!(workflow_id = %wf_id, task_id = %task_id, error = %e, "Sweep retry or advance after heartbeat timeout failed");
                     }
                 }
             }
@@ -271,15 +265,6 @@ impl WorkflowEngine {
                     }
                     Ok(_) => {}
                     Err(e) => tracing::error!(error = %e, "Background sweep failed"),
-                }
-                // Run due CRON schedules
-                match engine.run_due_schedules().await {
-                    Ok(n) if n > 0 => {
-                        tracing::info!(count = n, "CRON schedules triggered");
-                        work_done = true;
-                    }
-                    Err(e) => tracing::error!(error = %e, "CRON scheduler check failed"),
-                    _ => {}
                 }
                 // Check SLA breaches
                 match engine.check_sla_breaches().await {

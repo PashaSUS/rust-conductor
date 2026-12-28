@@ -109,7 +109,12 @@ async fn main() -> std::io::Result<()> {
         .expect("Failed to create Kafka task queue");
 
     #[cfg(not(feature = "kafka"))]
-    let queue = store::redis_queue::RedisTaskQueue::new(redis_pool.clone());
+    let queue = store::redis_queue::RedisTaskQueue::new(
+        redis_pool.clone(),
+        store::redis::ShardedRedis::for_polls(&redis_urls)
+            .await
+            .expect("Failed to create Redis pool for polls"),
+    );
 
     // Optional S3-compatible external payload storage (MinIO, AWS S3, etc.)
     #[cfg(feature = "external-storage")]
@@ -146,6 +151,12 @@ async fn main() -> std::io::Result<()> {
 
     // Start background sweeper for orphaned/stale tasks
     engine::WorkflowEngine::start_background_sweeper(std::sync::Arc::new(engine.clone()));
+
+    // Queue task retries when their delay ends
+    engine::WorkflowEngine::start_retry_dispatcher(std::sync::Arc::new(engine.clone()));
+
+    // Start cron and one-time schedules on time, independent of the sweeper interval
+    engine::WorkflowEngine::start_scheduler(std::sync::Arc::new(engine.clone()));
 
     let openapi = swagger::build_openapi();
 

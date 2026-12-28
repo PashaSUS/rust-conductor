@@ -124,7 +124,7 @@ export default function WorkflowDetail() {
         <TabsContent value="depgraph">
           <Card><CardContent className="pt-6">
             {wfDef ? (
-              <TaskDependencyGraph definitionTasks={wfDef.tasks} runtimeTasks={wf.tasks} onTaskClick={(refName) => { const task = wf.tasks.find((t2) => t2.referenceTaskName === refName); setSelectedDiagramTask(task ?? null); }} />
+              <TaskDependencyGraph definitionTasks={wfDef.tasks} runtimeTasks={wf.tasks} onTaskClick={(refName) => { const task = wf.tasks.filter((t2) => t2.referenceTaskName === refName).pop(); setSelectedDiagramTask(task ?? null); }} />
             ) : (
               <p className="text-muted-foreground text-sm">{t.loadingWorkflowDef}</p>
             )}

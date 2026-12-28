@@ -30,6 +30,9 @@ All configuration is done through environment variables. Below is the complete l
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `REDIS_URLS` | `redis://localhost:6379` | Comma-separated Redis URLs for sharded pool |
+| `REDIS_POOL_MAX_SIZE` | `64` | Connections per Redis shard for commands, per backend |
+| `REDIS_POLL_POOL_MAX_SIZE` | `512` | Connections per Redis shard for polls, per backend (Redis Streams queue only) |
+| `REDIS_POOL_WAIT_SECS` | `15` | How long to wait for a free Redis connection |
 
 ## Kafka (feature: `kafka`)
 

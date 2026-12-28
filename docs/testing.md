@@ -37,6 +37,8 @@ Unit tests run inside the same binary (via `#[cfg(test)]` modules), giving them 
 - **Loop condition evaluation** — `evaluate_loop_condition` with booleans, strings, numbers, `shouldContinue` precedence
 - **Model serde** — `TaskStatus`, `WorkflowStatus`, `WorkflowDef`, `TaskDef` serialization round-trips, SCREAMING_SNAKE_CASE compat
 - **Shard routing** — UUID-based shard assignment, distribution uniformity
+- **Task retries** — retry limit, backoff, terminal errors, timeout policy, `retryOnErrors`, workflow-level override (`src/engine/retry.rs`)
+- **Workflow output** — `outputParameters` expressions
 
 ### Running
 
@@ -45,6 +47,22 @@ cargo test                    # all unit tests
 cargo test -- --nocapture     # with stdout
 cargo test navigate_json      # filter by name
 ```
+
+### Live checks
+
+`backend/tests/retry_live.mjs` checks retries and `outputParameters` against two running replicas that share a
+throwaway database. Run it with Node; the header of the file has the command.
+
+`backend/tests/fork_join_live.mjs` completes fork branches at the same moment and checks that no `JOIN` gets stuck.
+
+`backend/tests/batch_poll_live.mjs` checks that batch polling hands out every task exactly once.
+
+`backend/tests/poll_timeout_live.mjs` checks that no task is lost when it arrives just as a poll gives up waiting.
+
+`backend/tests/api_live.mjs` checks REST endpoints the same way as Conductor OSS answers them.
+
+`backend/tests/system_tasks_live.mjs` checks `SWITCH`, `INLINE` and `DO_WHILE`. Conductor OSS passes it as well, so it
+also shows whether both behave the same.
 
 ---
 

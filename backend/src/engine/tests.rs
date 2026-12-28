@@ -3,8 +3,9 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::expression::{
-    evaluate_condition_tree, evaluate_loop_condition, navigate_json, resolve_expression,
-    resolve_string_value, resolve_value,
+    add_loop_aliases, evaluate_condition_tree, evaluate_loop_condition, is_simple_loop_condition,
+    loop_body, navigate_json, resolve_expression, resolve_output_parameters, resolve_string_value,
+    resolve_value,
 };
 use super::{is_task_failed, is_task_successful, is_task_terminal, queue_name_for};
 use crate::models::*;
@@ -399,6 +400,66 @@ fn resolve_value_with_task_output() {
 // ─── Loop condition evaluation ──────────────────────────────────────────
 
 #[test]
+fn simple_loop_conditions_are_told_from_javascript() {
+    for simple in [
+        "true",
+        "false",
+        "",
+        "last",
+        "iteration < 5",
+        "iteration <= 3",
+    ] {
+        assert!(is_simple_loop_condition(simple), "{simple}");
+    }
+    for script in [
+        "$.l.iteration < 5",
+        "iteration < $.max",
+        "if (true) { true; }",
+        "$.x",
+    ] {
+        assert!(!is_simple_loop_condition(script), "{script}");
+    }
+}
+
+#[test]
+fn loop_body_names_get_the_iteration_everywhere() {
+    let task: WorkflowTask = serde_json::from_value(json!({
+        "name": "l", "taskReferenceName": "l", "type": "DO_WHILE", "loopOver": [
+            { "name": "f", "taskReferenceName": "f", "type": "FORK_JOIN", "forkTasks": [[
+                { "name": "a", "taskReferenceName": "a" }
+            ]] },
+            { "name": "j", "taskReferenceName": "j", "type": "JOIN", "joinOn": ["a"] },
+            { "name": "i", "taskReferenceName": "i", "type": "DO_WHILE", "loopOver": [
+                { "name": "b", "taskReferenceName": "b" }
+            ] }
+        ]
+    }))
+    .unwrap();
+    let body = loop_body(&task, 2);
+    assert_eq!(body[0].fork_tasks[0][0].task_reference_name, "a__2");
+    assert_eq!(body[1].join_on, ["a__2"]);
+    let inner = loop_body(&body[2], 11);
+    assert_eq!(inner[0].task_reference_name, "b__2__11");
+    assert_eq!(inner[0].name, "b");
+}
+
+#[test]
+fn loop_aliases_mean_the_latest_iteration() {
+    let mut tasks = json!({
+        "a__2": 2, "a__10": 10, "a__9": 9,
+        "b__1__5": 15, "b__2__1": 21,
+        "c": 0, "c__1": 1,
+        "m__map_3": 3, "__4": 4
+    });
+    let tasks = tasks.as_object_mut().unwrap();
+    add_loop_aliases(tasks);
+    assert_eq!(tasks["a"], 10);
+    assert_eq!((&tasks["b"], &tasks["b__1"]), (&json!(21), &json!(15)));
+    assert_eq!(tasks["c"], 0);
+    assert!(!tasks.contains_key("m__map") && !tasks.contains_key(""));
+}
+
+#[test]
 fn loop_false_literal() {
     assert!(!evaluate_loop_condition("false", &json!({}), 0));
 }
@@ -685,7 +746,7 @@ fn start_workflow_request_minimal() {
     let json = json!({"name": "my_wf"});
     let req: StartWorkflowRequest = serde_json::from_value(json).unwrap();
     assert_eq!(req.name, "my_wf");
-    assert_eq!(req.version, 1); // default
+    assert_eq!(req.version, 0); // default
     assert!(req.input.is_null()); // serde default for Value is Null
 }
 
@@ -738,6 +799,7 @@ fn poll_task_serde() {
         poll_count: 1,
         retry_count: 0,
         priority: 0,
+        worker_id: None,
         env_vars: None,
     };
     let json_str = serde_json::to_string(&poll).unwrap();
@@ -1487,6 +1549,7 @@ fn contract_poll_task_field_names() {
         poll_count: 1,
         retry_count: 0,
         priority: 0,
+        worker_id: None,
         env_vars: None,
     };
     let v = serde_json::to_value(&poll).unwrap();
@@ -1899,4 +1962,80 @@ proptest! {
         let def: WorkflowDef = serde_json::from_value(wf).unwrap();
         prop_assert_eq!(def.tasks.len(), count);
     }
+}
+
+// ─── Workflow outputParameters ──────────────────────────────────────────
+
+fn resolved_outputs(output_parameters: Value) -> Value {
+    let context = json!({
+        "workflow": {
+            "workflowId": "wf-1",
+            "correlationId": null,
+            "input": { "id": 7 },
+            "variables": { "stage": "done" }
+        },
+        "fetch": {
+            "status": "COMPLETED",
+            "input": { "id": 7 },
+            "output": { "user": { "name": "Ana" }, "tags": ["a", "b"] }
+        }
+    });
+    let output_parameters: HashMap<String, Value> =
+        serde_json::from_value(output_parameters).unwrap();
+    resolve_output_parameters(&output_parameters, &context)
+}
+
+#[test]
+fn output_parameters_read_tasks_and_workflow() {
+    assert_eq!(
+        resolved_outputs(json!({
+            "id": "${workflow.input.id}",
+            "wf": "${workflow.workflowId}",
+            "stage": "${workflow.variables.stage}",
+            "user": "${fetch.output.user}",
+            "second": "${fetch.output.tags.1}",
+            "status": "${fetch.status}",
+            "sent": "${fetch.input.id}",
+            "fixed": true,
+            "nested": { "label": ["user ${fetch.output.user.name} #${workflow.input.id}"] }
+        })),
+        json!({
+            "id": 7,
+            "wf": "wf-1",
+            "stage": "done",
+            "user": { "name": "Ana" },
+            "second": "b",
+            "status": "COMPLETED",
+            "sent": 7,
+            "fixed": true,
+            "nested": { "label": ["user Ana #7"] }
+        })
+    );
+}
+
+#[test]
+fn output_parameters_without_a_match_are_null() {
+    assert_eq!(
+        resolved_outputs(json!({
+            "skipped_branch": "${other.output.x}",
+            "missing_field": "${fetch.output.nope}",
+            "mixed": "a ${other.output.x} b"
+        })),
+        json!({ "skipped_branch": null, "missing_field": null, "mixed": "a null b" })
+    );
+}
+
+#[test]
+fn grpc_enums_accept_conductor_and_server_spelling() {
+    use crate::grpc::proto_conv::enum_from_proto;
+    for name in ["LINEAR_BACKOFF", "LinearBackoff"] {
+        assert!(matches!(enum_from_proto(name), RetryLogic::LinearBackoff));
+    }
+    for name in ["TIME_OUT_WF", "TimeOutWf"] {
+        assert!(matches!(
+            enum_from_proto(name),
+            TaskTimeoutPolicy::TimeOutWf
+        ));
+    }
+    assert!(matches!(enum_from_proto(""), RetryLogic::Fixed));
 }

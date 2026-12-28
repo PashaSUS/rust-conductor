@@ -146,7 +146,7 @@ pub async fn run_migrations_for_shard(pool: &DbPool, shard_label: &str) {
 
     // Each statement must be executed separately — PG doesn't allow multiple
     // commands in a single prepared statement.
-    let statements: &[&str] = &[
+    let statements: &[&'static str] = &[
         r#"CREATE TABLE IF NOT EXISTS workflow_def (
             name        TEXT NOT NULL,
             version     INT NOT NULL DEFAULT 1,
@@ -261,6 +261,10 @@ pub async fn run_migrations_for_shard(pool: &DbPool, shard_label: &str) {
          ON scheduled_workflow (next_run_at) WHERE enabled = TRUE",
         // Add last_error column for schedule error visibility
         "ALTER TABLE scheduled_workflow ADD COLUMN IF NOT EXISTS last_error TEXT",
+        // One-time schedules, lateness policy and start retries
+        "ALTER TABLE scheduled_workflow ADD COLUMN IF NOT EXISTS run_at TIMESTAMPTZ",
+        "ALTER TABLE scheduled_workflow ADD COLUMN IF NOT EXISTS misfire_grace_seconds BIGINT",
+        "ALTER TABLE scheduled_workflow ADD COLUMN IF NOT EXISTS retry_at TIMESTAMPTZ",
         // Workflow tags column
         "ALTER TABLE workflow ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'",
         "CREATE INDEX IF NOT EXISTS idx_workflow_tags ON workflow USING GIN (tags)",
@@ -281,6 +285,12 @@ pub async fn run_migrations_for_shard(pool: &DbPool, shard_label: &str) {
          ON task (task_type, domain, status) WHERE status = 'SCHEDULED'",
         "CREATE INDEX IF NOT EXISTS idx_task_def_domain_status \
          ON task (task_def_name, domain, status) WHERE status = 'SCHEDULED'",
+        // Task retries: superseded attempts, and when a delayed attempt may be queued
+        "ALTER TABLE task ADD COLUMN IF NOT EXISTS retried BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE task ADD COLUMN IF NOT EXISTS retried_task_id TEXT",
+        "ALTER TABLE task ADD COLUMN IF NOT EXISTS enqueue_at TIMESTAMPTZ",
+        "CREATE INDEX IF NOT EXISTS idx_task_enqueue_at \
+         ON task (enqueue_at) WHERE enqueue_at IS NOT NULL AND status = 'SCHEDULED'",
         // Workflow templates
         r#"CREATE TABLE IF NOT EXISTS workflow_template (
             name        TEXT PRIMARY KEY,
@@ -303,7 +313,7 @@ pub async fn run_migrations_for_shard(pool: &DbPool, shard_label: &str) {
     ];
 
     let mut executed: u64 = 0;
-    for stmt in statements {
+    for &stmt in statements {
         if let Err(e) = sqlx::query(stmt).execute(&mut *tx).await {
             crate::metrics::record_migration_failure(shard_label);
             panic!("Failed to run database migration: {e}");

@@ -437,11 +437,7 @@ impl WorkflowEngine {
         let mut current = def.clone();
         let mut depth = 0;
 
-        loop {
-            let Some(ref parent_name) = current.base_workflow else {
-                break;
-            };
-
+        while let Some(ref parent_name) = current.base_workflow {
             if chain.contains(parent_name) {
                 return Err(EngineError::InvalidState(format!(
                     "Circular workflow inheritance detected: {} -> {}",
@@ -735,7 +731,7 @@ fn validate_workflow_def_graph(def: &WorkflowDef) -> ValidationResult {
 
 /// Recursively collect all tasks from a workflow definition (including
 /// nested tasks inside FORK branches, DECISION cases, DO_WHILE loops, etc.)
-fn collect_all_tasks(tasks: &[WorkflowTask]) -> Vec<&WorkflowTask> {
+pub(super) fn collect_all_tasks(tasks: &[WorkflowTask]) -> Vec<&WorkflowTask> {
     let mut result = Vec::new();
     for task in tasks {
         result.push(task);

@@ -355,6 +355,10 @@ export interface ThemeText {
   editSchedule: string;
   deleteSchedule: string;
   cronExpression: string;
+  scheduleWhen: string;
+  scheduleRecurring: string;
+  scheduleOnce: string;
+  scheduleRunAt: string;
   timezoneLabel: string;
   enabled: string;
   disabled: string;

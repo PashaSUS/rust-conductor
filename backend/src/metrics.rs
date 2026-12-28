@@ -215,17 +215,17 @@ pub fn record_http_request(method: &str, path: &str, status: u16, duration_secs:
 }
 
 pub fn record_workflow_started() {
-    WORKFLOWS_RUNNING.with_label_values(&[]).inc();
+    WORKFLOWS_RUNNING.with_label_values::<&str>(&[]).inc();
 }
 
 pub fn record_workflow_completed() {
-    WORKFLOWS_RUNNING.with_label_values(&[]).dec();
-    WORKFLOWS_COMPLETED.with_label_values(&[]).inc();
+    WORKFLOWS_RUNNING.with_label_values::<&str>(&[]).dec();
+    WORKFLOWS_COMPLETED.with_label_values::<&str>(&[]).inc();
 }
 
 pub fn record_workflow_failed() {
-    WORKFLOWS_RUNNING.with_label_values(&[]).dec();
-    WORKFLOWS_FAILED.with_label_values(&[]).inc();
+    WORKFLOWS_RUNNING.with_label_values::<&str>(&[]).dec();
+    WORKFLOWS_FAILED.with_label_values::<&str>(&[]).inc();
 }
 
 pub fn record_task_poll(task_type: &str) {
