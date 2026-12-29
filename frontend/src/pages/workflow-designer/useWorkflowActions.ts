@@ -4,15 +4,16 @@ import type { WorkflowDef } from "@/api/conductor";
 import { toast } from "sonner";
 import type { DesignerTask } from "./types";
 import { DATA_EDGE_STYLE, FLOW_EDGE_STYLE, TASK_TYPE_DEFAULT_INPUTS } from "./constants";
+import { fromWorkflowTask, nestedCount, withoutNestedTasks } from "./definition";
 import type { WorkflowState } from "./useWorkflowState";
 
 /** Extract branching metadata for node display */
 export function getBranchMeta(task: DesignerTask) {
   if (task.type === "DECISION" || task.type === "SWITCH") {
-    return { caseCount: task.caseNames?.length ?? 0, caseNames: task.caseNames ?? [], expression: task.caseExpression };
+    return { caseCount: task.caseNames?.length ?? 0, caseNames: task.caseNames ?? [], expression: task.caseExpression, nested: nestedCount(task) };
   }
-  if (task.type === "DO_WHILE") return { condition: task.loopCondition };
-  if (task.type === "FORK_JOIN" || task.type === "DYNAMIC_FORK_JOIN") return {};
+  if (task.type === "DO_WHILE") return { condition: task.loopCondition, nested: nestedCount(task) };
+  if (task.type === "FORK_JOIN" || task.type === "DYNAMIC_FORK_JOIN") return { nested: nestedCount(task) };
   return undefined;
 }
 
@@ -52,7 +53,7 @@ export function useWorkflowActions(state: WorkflowState) {
   const {
     setTasks, setNodes, setEdges, setEditingTask,
     nodes, tasks, taskDefMap, tasksRef, nextIdRef,
-    setWorkflowName, setWorkflowVersion, setWorkflowDesc, setWorkflowInputKeys,
+    setWorkflowName, setWorkflowVersion, setWorkflowDesc, setWorkflowInputKeys, setSourceDef,
   } = state;
 
   /* ── Connection handler (flow + data) ── */
@@ -151,7 +152,8 @@ export function useWorkflowActions(state: WorkflowState) {
     const task = tasksRef.current.find((t) => t.id === id);
     if (!task) return;
     const newId = `task_${nextIdRef.current++}`;
-    const dup: DesignerTask = { ...task, id: newId, taskReferenceName: `${task.taskReferenceName}_copy` };
+    const dup: DesignerTask = { ...task, id: newId, taskReferenceName: `${task.taskReferenceName}_copy`,
+      source: task.source && withoutNestedTasks(task.source) };
     setTasks((prev) => { const idx = prev.findIndex((t) => t.id === id); const next = [...prev]; next.splice(idx + 1, 0, dup); return next; });
     const srcNode = nodes.find((n) => n.id === id);
     const pos = srcNode ? { x: srcNode.position.x + 40, y: srcNode.position.y + 40 } : { x: 300, y: 200 };
@@ -159,7 +161,7 @@ export function useWorkflowActions(state: WorkflowState) {
       label: dup.taskReferenceName, taskType: dup.type, refName: dup.taskReferenceName, stepNumber: 0,
       inputKeys: Object.keys(dup.inputParameters), outputKeys: dup.outputKeys, branchMeta: getBranchMeta(dup),
     }}]);
-    toast.success("Task duplicated");
+    toast.success(nestedCount(task) > 0 ? "Task duplicated without its nested tasks" : "Task duplicated");
   }, [nodes, tasksRef, nextIdRef, setTasks, setNodes]);
 
   /* ── Move task (sidebar reorder) ── */
@@ -187,6 +189,7 @@ export function useWorkflowActions(state: WorkflowState) {
     setWorkflowVersion(def.version);
     setWorkflowDesc(def.description || "");
     setWorkflowInputKeys(def.inputParameters || []);
+    setSourceDef(def);
     nextIdRef.current = 1;
 
     const newTasks: DesignerTask[] = [];
@@ -199,17 +202,7 @@ export function useWorkflowActions(state: WorkflowState) {
     def.tasks.forEach((wt, idx) => {
       const id = `task_${nextIdRef.current++}`;
       const td = taskDefMap.get(wt.name);
-      const dt: DesignerTask = {
-        id, name: wt.name, taskReferenceName: wt.taskReferenceName,
-        type: wt.type || "SIMPLE", description: wt.description || "",
-        inputParameters: (wt.inputParameters as Record<string, unknown>) || {},
-        inputParameterDefinitions: wt.inputParameterDefinitions,
-        outputKeys: td?.outputKeys ?? [], subWorkflowParam: wt.subWorkflowParam,
-        optional: wt.optional, caseExpression: wt.caseExpression,
-        caseValueParam: wt.caseValueParam,
-        caseNames: wt.decisionCases ? Object.keys(wt.decisionCases) : undefined,
-        loopCondition: wt.loopCondition,
-      };
+      const dt = fromWorkflowTask(wt, id, td?.outputKeys ?? []);
       newTasks.push(dt);
       newNodes.push({ id, type: "designerTask", position: { x: 250, y: 120 + idx * 160 }, data: {
         label: dt.taskReferenceName, taskType: dt.type, refName: dt.taskReferenceName,
@@ -234,7 +227,7 @@ export function useWorkflowActions(state: WorkflowState) {
     setTimeout(() => fitView({ padding: 0.2 }), 100);
     toast.success(`Loaded "${def.name}" v${def.version}`);
   }, [fitView, taskDefMap, nextIdRef, setTasks, setNodes, setEdges, setEditingTask,
-      setWorkflowName, setWorkflowVersion, setWorkflowDesc, setWorkflowInputKeys]);
+      setWorkflowName, setWorkflowVersion, setWorkflowDesc, setWorkflowInputKeys, setSourceDef]);
 
   /* ── Auto layout ── */
   const autoLayout = useCallback(() => {
@@ -256,9 +249,9 @@ export function useWorkflowActions(state: WorkflowState) {
 
   /* ── Clear all ── */
   const clearAll = useCallback(() => {
-    setTasks([]); setNodes([]); setEdges([]); setEditingTask(null);
+    setTasks([]); setNodes([]); setEdges([]); setEditingTask(null); setSourceDef(null);
     nextIdRef.current = 1;
-  }, [setTasks, setNodes, setEdges, setEditingTask, nextIdRef]);
+  }, [setTasks, setNodes, setEdges, setEditingTask, setSourceDef, nextIdRef]);
 
   return { onConnect, addTask, removeTask, duplicateTask, moveTask, updateTask, importWorkflow, autoLayout, clearAll };
 }

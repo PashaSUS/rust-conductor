@@ -12,6 +12,7 @@ import { Plus, Trash2, Zap, Link2 } from "lucide-react";
 import { toast } from "sonner";
 import type { DesignerTask } from "./types";
 import { TASK_TYPES, TASK_TYPE_COLORS } from "./constants";
+import { nestedCount } from "./definition";
 import { DecisionFields, DoWhileFields, DynamicForkFields } from "./BranchingFields";
 
 interface TaskEditorPanelProps {
@@ -121,6 +122,7 @@ export function TaskEditorPanel({
   };
 
   const color = TASK_TYPE_COLORS[editingTask.type] ?? "#9ca3af";
+  const nested = nestedCount(editingTask);
   const stepIdx = tasks.findIndex((t) => t.id === editingTask.id);
 
   return (
@@ -134,6 +136,12 @@ export function TaskEditorPanel({
         <Badge variant="outline" className="text-xs" style={{ borderColor: color }}>{editingTask.type}</Badge>
         <span className="text-[9px] text-muted-foreground ml-auto">Step {stepIdx + 1} of {tasks.length}</span>
       </div>
+
+      {nested > 0 && (
+        <p className="text-[10px] text-muted-foreground bg-muted/50 rounded p-2">
+          Contains {nested} nested task{nested !== 1 ? "s" : ""}. They are kept when you save, but cannot be edited here.
+        </p>
+      )}
 
       {editingTask.type === "SIMPLE" && (
         <div>

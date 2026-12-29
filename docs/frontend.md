@@ -205,7 +205,7 @@ location / { try_files $uri /index.html; }   # SPA fallback
 | Package | Version | Why This Library |
 |---------|---------|-----------------|
 | `react` | 19 | UI framework — component model, hooks, concurrent features |
-| `react-router` | 7 | Client-side routing — nested routes, data loading |
+| `react-router` | 8 | Client-side routing — nested routes, data loading |
 | `@tanstack/react-query` | 5 | Server state — caching, refetch, mutations, devtools |
 | `@xyflow/react` | — | Workflow DAG diagram rendering |
 | `recharts` | — | Dashboard charts (status distribution, execution counts) |
@@ -214,7 +214,7 @@ location / { try_files $uri /index.html; }   # SPA fallback
 | `lucide-react` | — | Icon library — consistent, tree-shakeable SVG icons |
 | `sonner` | — | Toast notifications — minimal, animated, accessible |
 | `vite` | 8 | Build tool — fast dev server, optimized production builds |
-| `typescript` | ~5.9 | Type safety — catch API mismatches at compile time |
+| `typescript` | ~6.0 | Type safety — catch API mismatches at compile time |
 
 ---
 

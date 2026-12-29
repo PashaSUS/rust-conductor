@@ -117,7 +117,7 @@ export function CreateScheduleDialog({
 
   const handleSubmit = () => {
     if (!name.trim() || !hasTime || !selectedName.trim()) return;
-    let parsedInput: unknown = {};
+    let parsedInput: unknown;
     try { parsedInput = getInputObject(); } catch { toast.error(t.toastInvalidJson); return; }
     createMut.mutate({
       name: name.trim(), timezone,

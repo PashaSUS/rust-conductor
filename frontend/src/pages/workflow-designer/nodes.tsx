@@ -83,7 +83,7 @@ export function DesignerTaskNode({ id, data, selected }: {
   data: {
     label: string; taskType: string; refName: string; stepNumber: number;
     inputKeys: string[]; outputKeys: string[];
-    branchMeta?: { caseCount?: number; caseNames?: string[]; expression?: string; condition?: string };
+    branchMeta?: { caseCount?: number; caseNames?: string[]; expression?: string; condition?: string; nested?: number };
   };
   selected?: boolean;
 }) {
@@ -91,6 +91,8 @@ export function DesignerTaskNode({ id, data, selected }: {
   const color = TASK_TYPE_COLORS[data.taskType] ?? "#9ca3af";
   const inputKeys: string[] = data.inputKeys ?? [];
   const outputKeys: string[] = data.outputKeys ?? [];
+  const nestedCount = data.branchMeta?.nested ?? 0;
+  const nested = nestedCount > 0 ? ` · ${nestedCount} nested task${nestedCount !== 1 ? "s" : ""}` : "";
   return (
     <div className={`rounded-xl min-w-56 shadow-md transition-shadow hover:shadow-lg ${selected ? "ring-2 ring-primary" : ""}`}
       style={{ border: `2px solid ${color}`, background: "var(--color-card, #fff)" }}>
@@ -163,7 +165,7 @@ export function DesignerTaskNode({ id, data, selected }: {
           <div className="px-3 py-1.5 flex items-center gap-1.5">
             <GitBranch className="h-3 w-3 shrink-0" style={{ color }} />
             <span className="text-[9px] font-semibold" style={{ color }}>
-              {data.branchMeta?.caseCount ? `${data.branchMeta.caseCount} case${data.branchMeta.caseCount !== 1 ? "s" : ""}` : "No cases"}
+              {data.branchMeta?.caseCount ? `${data.branchMeta.caseCount} case${data.branchMeta.caseCount !== 1 ? "s" : ""}` : "No cases"}{nested}
             </span>
             {data.branchMeta?.expression && (
               <span className="text-[8px] text-muted-foreground font-mono truncate ml-auto max-w-24">{data.branchMeta.expression}</span>
@@ -198,7 +200,7 @@ export function DesignerTaskNode({ id, data, selected }: {
         <div className="px-3 py-1.5 border-t border-border/30 flex items-center gap-1.5" style={{ background: `${color}08` }}>
           <GitFork className="h-3 w-3 shrink-0" style={{ color }} />
           <span className="text-[9px]" style={{ color }}>
-            {data.taskType === "DYNAMIC_FORK_JOIN" ? "Dynamic parallel" : "Parallel branches"}
+            {data.taskType === "DYNAMIC_FORK_JOIN" ? "Dynamic parallel" : "Parallel branches"}{nested}
           </span>
         </div>
       )}
@@ -206,7 +208,7 @@ export function DesignerTaskNode({ id, data, selected }: {
       {data.taskType === "DO_WHILE" && (
         <div className="px-3 py-1.5 border-t border-border/30 flex items-center gap-1.5" style={{ background: `${color}08` }}>
           <Repeat className="h-3 w-3 shrink-0" style={{ color }} />
-          <span className="text-[9px]" style={{ color }}>Loop</span>
+          <span className="text-[9px]" style={{ color }}>Loop{nested}</span>
           {data.branchMeta?.condition && (
             <span className="text-[8px] text-muted-foreground font-mono truncate ml-auto max-w-24">{data.branchMeta.condition}</span>
           )}

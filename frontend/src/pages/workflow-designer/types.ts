@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { TaskInputParameterDef } from "@/api/conductor-types";
+import type { TaskInputParameterDef, WorkflowTask } from "@/api/conductor-types";
 
 export interface ContextMenuItem {
   label: string;
@@ -28,4 +28,6 @@ export interface DesignerTask {
   caseNames?: string[];
   // Do While loop
   loopCondition?: string;
+  /** The imported task, with the fields and nested tasks the designer does not show. */
+  source?: WorkflowTask;
 }

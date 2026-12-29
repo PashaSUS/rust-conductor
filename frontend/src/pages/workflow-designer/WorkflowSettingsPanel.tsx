@@ -16,7 +16,7 @@ interface WorkflowSettingsPanelProps {
   setInputKeyDraft: (v: string) => void;
   addInputKey: () => void;
   removeInputKey: (k: string) => void;
-  workflowOutputParams: Record<string, string>;
+  workflowOutputParams: Record<string, unknown>;
   validationErrors: string[];
   onClose: () => void;
 }

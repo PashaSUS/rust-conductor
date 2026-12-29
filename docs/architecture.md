@@ -181,6 +181,6 @@ See [Feature Flags & Build Profiles](feature-flags.md) for build profiles and de
 
 ### Container Images
 
-**Backend** (`backend/Dockerfile`): Multi-stage build `rust:1.94-slim` → `debian:trixie-slim`. Exposes 8090 (REST) + 50055 (gRPC).
+**Backend** (`backend/Dockerfile`): Multi-stage build `rust:1.100-slim` → `debian:trixie-slim`. Exposes 8090 (REST) + 50055 (gRPC).
 
 **Frontend** (`frontend/Dockerfile`): Multi-stage build `node:24` → `serve`. Exposes 3170.

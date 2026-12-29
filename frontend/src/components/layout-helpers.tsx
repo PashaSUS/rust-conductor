@@ -106,10 +106,11 @@ export function PageTransition({ locationKey, children }: { locationKey: string;
     }
   }, [locationKey, children]);
 
+  // No transform at rest: it would offset every `position: fixed` element on the page.
   return (
     <div
       className="transition-all duration-150 ease-in-out"
-      style={{ opacity: transitioning ? 0 : 1, transform: transitioning ? "translateY(4px)" : "translateY(0)" }}
+      style={{ opacity: transitioning ? 0 : 1, transform: transitioning ? "translateY(4px)" : "none" }}
     >
       {displayChildren}
     </div>

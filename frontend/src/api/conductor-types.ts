@@ -71,6 +71,8 @@ export interface WorkflowTask {
   defaultCase?: WorkflowTask[];
   caseExpression?: string;
   caseValueParam?: string;
+  evaluatorType?: string;
+  expression?: string;
   loopCondition?: string;
   loopOver?: WorkflowTask[];
   subWorkflowParam?: { name: string; version?: number };

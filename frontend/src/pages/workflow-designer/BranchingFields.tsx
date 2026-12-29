@@ -115,7 +115,7 @@ export function DynamicForkFields({ editingTask, setEditingTask }: { editingTask
       <p className="text-[9px] text-muted-foreground">Set the input parameter containing the array of tasks to fork.</p>
       <div>
         <label className="text-[10px] text-muted-foreground">Tasks Param Name</label>
-        <Input value={(editingTask.inputParameters?.dynamicForkJoinTasksParam as string) ?? "dynamicTasks"} onChange={(e) => setEditingTask({ ...editingTask, inputParameters: { ...editingTask.inputParameters, dynamicForkJoinTasksParam: e.target.value } })} className="h-8 text-xs" placeholder="dynamicTasks" />
+        <Input value={(editingTask.inputParameters?.dynamicForkJoinTasksParam as string) ?? editingTask.source?.dynamicForkJoinTasksParam ?? "dynamicTasks"} onChange={(e) => setEditingTask({ ...editingTask, inputParameters: { ...editingTask.inputParameters, dynamicForkJoinTasksParam: e.target.value } })} className="h-8 text-xs" placeholder="dynamicTasks" />
       </div>
     </div>
   );

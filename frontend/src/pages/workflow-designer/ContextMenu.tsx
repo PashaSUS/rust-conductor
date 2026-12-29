@@ -1,8 +1,16 @@
-import { useRef, useEffect } from "react";
+import { useRef, useEffect, useLayoutEffect } from "react";
 import type { ContextMenuItem } from "./types";
 
 export function ContextMenu({ x, y, items, onClose }: { x: number; y: number; items: ContextMenuItem[]; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
+
+  // Keep the whole menu inside the window when it opens near an edge.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.left = `${Math.max(8, Math.min(x, window.innerWidth - el.offsetWidth - 8))}px`;
+    el.style.top = `${Math.max(8, Math.min(y, window.innerHeight - el.offsetHeight - 8))}px`;
+  }, [x, y, items]);
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {
@@ -18,7 +26,7 @@ export function ContextMenu({ x, y, items, onClose }: { x: number; y: number; it
     <div
       ref={ref}
       style={{ position: "fixed", top: y, left: x, zIndex: 9999 }}
-      className="min-w-45 rounded-lg border bg-popover text-popover-foreground shadow-lg py-1 animate-in fade-in-0 zoom-in-95"
+      className="min-w-45 max-h-[calc(100vh-1rem)] overflow-y-auto rounded-lg border bg-popover text-popover-foreground shadow-lg py-1 animate-in fade-in-0 zoom-in-95"
     >
       {items.map((item, i) =>
         item.separator ? (
