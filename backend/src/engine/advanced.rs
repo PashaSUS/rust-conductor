@@ -220,6 +220,7 @@ impl WorkflowEngine {
                 "compensationIndex": idx,
             });
 
+            let comp = &super::system_tasks::with_input(comp, &comp_input);
             let seq = 10000 + idx as i32;
             match comp.task_type.as_str() {
                 "HTTP" => {
@@ -239,6 +240,18 @@ impl WorkflowEngine {
                     if let Err(e) = self
                         .handle_lambda_task(workflow_id, comp, &comp_input, seq)
                         .await
+                    {
+                        tracing::error!(
+                            workflow_id = %workflow_id,
+                            compensation_ref = %comp.task_reference_name,
+                            error = %e,
+                            "Saga compensation task failed"
+                        );
+                    }
+                }
+                kind if super::agent::task::is_agent_task(kind) => {
+                    if let Err(e) =
+                        Box::pin(self.handle_agent_task(workflow_id, comp, &comp_input, seq)).await
                     {
                         tracing::error!(
                             workflow_id = %workflow_id,

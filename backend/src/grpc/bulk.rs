@@ -70,7 +70,7 @@ impl pb::bulk_service_server::BulkService for BulkServiceImpl {
         let ids = request.into_inner().workflow_ids;
         let resp = self
             .engine
-            .bulk_restart(&ids)
+            .bulk_restart(&ids, false)
             .await
             .map_err(engine_err_to_status)?;
         Ok(Response::new(to_proto(resp)))

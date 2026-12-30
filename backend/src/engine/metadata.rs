@@ -125,7 +125,8 @@ impl WorkflowEngine {
             None => {
                 tracing::error!(name = %name, version = ?version, "Workflow definition not found");
                 Err(EngineError::NotFound(format!(
-                    "Workflow definition not found: {name}"
+                    "No such workflow found by name: {name}, version: {}",
+                    version.map_or("null".into(), |v| v.to_string())
                 )))
             }
         }
@@ -154,7 +155,7 @@ impl WorkflowEngine {
 
         if result.rows_affected() == 0 {
             return Err(EngineError::NotFound(format!(
-                "Workflow def {name} v{version} not found"
+                "No such workflow definition: {name} version: {version}"
             )));
         }
         self.cache_invalidate_workflow_def(name, version);
@@ -211,7 +212,9 @@ impl WorkflowEngine {
             }
             None => {
                 tracing::error!(name = %name, "Task def not found");
-                Err(EngineError::NotFound(format!("Task def not found: {name}")))
+                Err(EngineError::NotFound(format!(
+                    "No such taskType found by name: {name}"
+                )))
             }
         }
     }
@@ -235,7 +238,7 @@ impl WorkflowEngine {
             .map_err(|e| EngineError::Database(e.to_string()))?;
 
         if result.rows_affected() == 0 {
-            return Err(EngineError::NotFound(format!("Task def {name} not found")));
+            return Err(EngineError::NotFound("No such task definition".into()));
         }
         self.cache_invalidate_task_def(name);
         Ok(())

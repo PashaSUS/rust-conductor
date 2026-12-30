@@ -46,6 +46,15 @@ function randString(len: number) {
   return Array.from({ length: len }, () => chars[randInt(0, chars.length - 1)]).join("");
 }
 
+/** A child workflow that ends at once, so that no other definition is needed. */
+function childDefinition(name: string): WorkflowDef {
+  return {
+    name,
+    version: 1,
+    tasks: [{ name: "echo", taskReferenceName: "echo", type: "INLINE", inputParameters: { evaluatorType: "javascript", expression: "1" } }],
+  };
+}
+
 export function generateRandomWorkflowDef(taskDefs: TaskDef[], taskCount: number): WorkflowDef {
   const name = `stress_${randWord()}_${randWord()}_${randString(4)}`;
   const inputParams = Array.from({ length: randInt(1, 4) }, () => randWord());
@@ -77,11 +86,14 @@ export function generateRandomWorkflowDef(taskDefs: TaskDef[], taskCount: number
       };
     }
 
+    if (type === "EVENT") inputParameters["sink"] = "conductor:stress_test";
+
     return {
       name: taskName,
       taskReferenceName: `${name}_task_${i}`,
       type,
       inputParameters,
+      ...(type === "SUB_WORKFLOW" ? { subWorkflowParam: { name: `${name}_child_${i}`, workflowDefinition: childDefinition(`${name}_child_${i}`) } } : {}),
       optional: randBool() && i > 0,
     };
   });

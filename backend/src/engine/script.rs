@@ -43,19 +43,32 @@ fn run(script: &str, input: &str, limit: Duration) -> Result<Value, String> {
             ctx.globals().set("$", ctx.json_parse(input)?)?;
             let mut options = EvalOptions::default();
             options.strict = false;
-            let value: rquickjs::Value = ctx.eval_with_options(script, options)?;
+            let evaluated: rquickjs::Result<rquickjs::Value> =
+                ctx.eval_with_options(script, options);
+            let value = match evaluated {
+                // LAMBDA scripts are the body of a function.
+                Err(_) if script.contains("return") && is_stray_return(&ctx) => {
+                    let mut options = EvalOptions::default();
+                    options.strict = false;
+                    ctx.eval_with_options(format!("(function(){{{script}\n}})()"), options)?
+                }
+                other => other?,
+            };
             ctx.json_stringify(value)?
                 .map(|s| s.to_string())
                 .transpose()
         })();
         evaluated.catch(&ctx).map_err(|e| match &e {
             CaughtError::Exception(e) => format!(
-                "{}: {}",
+                "Error evaluating the script `{}: {}`{}",
                 e.get::<_, String>("name")
                     .unwrap_or_else(|_| "Error".into()),
-                e.message().unwrap_or_default()
+                e.message().unwrap_or_default(),
+                e.stack()
+                    .and_then(|stack| line_of(&stack))
+                    .map_or(String::new(), |line| format!(" at line {line}"))
             ),
-            other => other.to_string(),
+            other => format!("Error evaluating the script `{}`", other.to_string().trim()),
         })
     });
     match result {
@@ -66,8 +79,28 @@ fn run(script: &str, input: &str, limit: Duration) -> Result<Value, String> {
             "Script not evaluated within {} seconds, interrupted",
             limit.as_secs()
         )),
-        Err(e) => Err(format!("Error evaluating the script: {}", e.trim())),
+        Err(e) => Err(e),
     }
+}
+
+/// Takes the pending exception. Puts it back unless it is about a `return`
+/// outside of a function.
+fn is_stray_return(ctx: &rquickjs::Ctx<'_>) -> bool {
+    let exception = ctx.catch();
+    let is_stray = exception
+        .as_exception()
+        .and_then(|e| e.message())
+        .is_some_and(|message| message.contains("return not in a function"));
+    if !is_stray {
+        ctx.throw(exception);
+    }
+    is_stray
+}
+
+/// The line in a stack trace such as `at f (eval_script:3:7)`.
+fn line_of(stack: &str) -> Option<u32> {
+    let (_, position) = stack.split_once("eval_script:")?;
+    position.split([':', ')', '\n']).next()?.trim().parse().ok()
 }
 
 #[cfg(test)]
@@ -96,6 +129,10 @@ mod tests {
         ok("undeclared = 1; undeclared + 1", json!(2));
         ok("$.missing", Value::Null);
         ok("(() => 1)", Value::Null);
+        ok(
+            "if ($.a > 1) { return true } else { return false }",
+            json!(true),
+        );
     }
 
     #[test]

@@ -14,7 +14,9 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ message: res.statusText }));
-    throw new Error(err.message || res.statusText);
+    // Refused definitions list what is wrong with them
+    const details = (err.validationErrors ?? []).map((v: { message: string }) => v.message);
+    throw new Error(details.length > 0 ? details.join("\n") : err.message || res.statusText);
   }
   if (res.status === 204) return undefined as T;
   const text = await res.text();
@@ -75,10 +77,10 @@ export const workflowApi = {
     request<void>(`/workflow/${encodeURIComponent(id)}/resume`, { method: "PUT" }),
 
   restart: (id: string) =>
-    request<string>(`/workflow/${encodeURIComponent(id)}/restart`, { method: "POST" }),
+    request<void>(`/workflow/${encodeURIComponent(id)}/restart`, { method: "POST" }),
 
   retry: (id: string) =>
-    request<string>(`/workflow/${encodeURIComponent(id)}/retry`, { method: "POST" }),
+    request<void>(`/workflow/${encodeURIComponent(id)}/retry`, { method: "POST" }),
 
   stats: () => request<Record<string, number>>("/workflow/stats"),
 

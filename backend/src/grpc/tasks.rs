@@ -5,6 +5,7 @@ use super::metadata::engine_err_to_status;
 use super::pb;
 use super::proto_conv;
 use crate::engine::WorkflowEngine;
+use crate::engine::search::TaskSearch;
 
 pub struct TaskServiceImpl {
     engine: Arc<WorkflowEngine>,
@@ -147,15 +148,15 @@ impl pb::task_service_server::TaskService for TaskServiceImpl {
         let req = request.into_inner();
         let result = self
             .engine
-            .search_tasks(
-                opt(&req.workflow_id),
-                opt(&req.task_type),
-                opt(&req.status),
-                opt(&req.free_text),
-                None,
-                req.start,
-                req.size,
-            )
+            .search_tasks(TaskSearch {
+                workflow_id: opt(&req.workflow_id),
+                task_type: opt(&req.task_type),
+                status: opt(&req.status),
+                free_text: opt(&req.free_text),
+                start: req.start,
+                size: req.size,
+                ..Default::default()
+            })
             .await
             .map_err(engine_err_to_status)?;
         Ok(Response::new(pb::TaskSearchResponse {

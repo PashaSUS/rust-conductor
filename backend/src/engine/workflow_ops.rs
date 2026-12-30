@@ -8,12 +8,12 @@ use uuid::Uuid;
 
 use super::WorkflowEngine;
 use super::error::EngineError;
-use super::rows::{TaskRow, WorkflowRow, WorkflowSummaryRow};
-use super::search_query;
+use super::rerun::has_ended;
+use super::rows::{TaskRow, WorkflowRow};
 use crate::models::*;
 
 /// Simple base64 encode (no padding, URL-safe).
-fn base64_encode(data: &[u8]) -> String {
+pub(super) fn base64_encode(data: &[u8]) -> String {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
     for chunk in data.chunks(3) {
@@ -34,7 +34,7 @@ fn base64_encode(data: &[u8]) -> String {
 }
 
 /// Simple base64 decode (URL-safe, no padding).
-fn base64_decode(data: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn base64_decode(data: &[u8]) -> Option<Vec<u8>> {
     fn val(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some((c - b'A') as u32),
@@ -68,8 +68,115 @@ fn base64_decode(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+pub(crate) fn not_found(workflow_id: &str) -> EngineError {
+    EngineError::NotFound(format!("No such workflow found by id: {workflow_id}"))
+}
+
+/// Names of the tasks that failed at some point, each once.
+fn failed_names(tasks: &[TaskResult], name: fn(&TaskResult) -> &String) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for task in tasks.iter().filter(|t| super::is_task_failed(&t.status)) {
+        if !names.contains(name(task)) {
+            names.push(name(task).clone());
+        }
+    }
+    names
+}
+
+fn workflow_from_row(row: WorkflowRow, mut tasks: Vec<TaskResult>) -> Workflow {
+    for task in &mut tasks {
+        task.workflow_type = Some(row.workflow_name.clone());
+        task.correlation_id = row.correlation_id.clone();
+        task.workflow_priority = Some(row.priority);
+    }
+    Workflow {
+        workflow_id: row.workflow_id,
+        workflow_name: row.workflow_name,
+        workflow_version: row.workflow_version,
+        status: serde_json::from_value(Value::String(row.status))
+            .unwrap_or(WorkflowStatus::Running),
+        input: row.input,
+        output: row.output,
+        failed_reference_task_names: failed_names(&tasks, |t| &t.reference_task_name),
+        failed_task_names: failed_names(&tasks, |t| &t.task_def_name),
+        tasks,
+        correlation_id: row.correlation_id,
+        create_time: row.start_time.timestamp_millis(),
+        start_time: row.start_time.timestamp_millis(),
+        end_time: row.end_time.map(|t| t.timestamp_millis()),
+        update_time: row.update_time.timestamp_millis(),
+        created_by: row.created_by,
+        updated_by: None,
+        reason_for_incompletion: row.reason_for_incompletion,
+        workflow_definition: row
+            .workflow_def
+            .and_then(|v| serde_json::from_value(v).ok()),
+        priority: row.priority,
+        variables: serde_json::from_value(row.variables).unwrap_or_default(),
+        owner_app: None,
+        parent_workflow_id: row.parent_workflow_id,
+        parent_workflow_task_id: row.parent_workflow_task_id,
+        re_run_from_workflow_id: None,
+        event: None,
+        task_to_domain: serde_json::from_value(row.task_to_domain).unwrap_or_default(),
+        external_input_payload_storage_path: None,
+        external_output_payload_storage_path: None,
+        last_retried_time: row.last_retried_time.map(|t| t.timestamp_millis()),
+        history: vec![],
+        idempotency_key: None,
+        rate_limit_key: None,
+        rate_limited: None,
+    }
+}
+
+/// `tasks` come sorted by position and attempt. A later attempt has the position
+/// of the first, so it moves to where it belongs in time.
+fn number_tasks(tasks: Vec<TaskResult>) -> Vec<TaskResult> {
+    let (mut retries, mut numbered): (Vec<_>, Vec<_>) =
+        tasks.into_iter().partition(|t| t.retry_count > 0);
+    retries.sort_by_key(|t| t.scheduled_time);
+    for retry in retries {
+        let at = numbered
+            .iter()
+            .position(|t| t.scheduled_time > retry.scheduled_time)
+            .unwrap_or(numbered.len());
+        numbered.insert(at, retry);
+    }
+    for (i, task) in numbered.iter_mut().enumerate() {
+        task.seq = i as i32 + 1;
+    }
+    numbered
+}
+
 impl WorkflowEngine {
+    /// The workflow as clients see it, with its tasks numbered from 1 in the
+    /// order they were created.
     pub async fn get_workflow(&self, workflow_id: &str) -> Result<Workflow, EngineError> {
+        let mut workflow = self.load_workflow(workflow_id).await?;
+        workflow.tasks = number_tasks(workflow.tasks);
+        let defined = workflow
+            .workflow_definition
+            .as_ref()
+            .map_or(&[][..], |def| &def.tasks);
+        for task in &mut workflow.tasks {
+            let iteration = task
+                .reference_task_name
+                .rsplit_once("__")
+                .and_then(|(_, iteration)| iteration.parse().ok());
+            task.iteration = Some(iteration.unwrap_or(0));
+            task.loop_over_task = iteration.is_some();
+            task.queue_wait_time = task
+                .start_time
+                .zip(task.scheduled_time)
+                .map(|(started, scheduled)| (started - scheduled).max(0));
+            task.workflow_task = super::retry::find_task(defined, &task.reference_task_name)
+                .and_then(|task| serde_json::to_value(task).ok());
+        }
+        Ok(workflow)
+    }
+
+    /// The workflow with the engine's own task positions.
+    pub(crate) async fn load_workflow(&self, workflow_id: &str) -> Result<Workflow, EngineError> {
         let db = self.shards.shard_for(workflow_id);
 
         let wf_row = sqlx::query_as::<_, WorkflowRow>(
@@ -84,7 +191,7 @@ impl WorkflowEngine {
         })?
         .ok_or_else(|| {
             tracing::error!(workflow_id = %workflow_id, "Workflow not found");
-            EngineError::NotFound(format!("Workflow not found: {workflow_id}"))
+            not_found(workflow_id)
         })?;
 
         let tasks = sqlx::query_as::<_, TaskRow>(
@@ -100,103 +207,81 @@ impl WorkflowEngine {
 
         let tasks: Vec<TaskResult> = tasks.into_iter().map(|r| r.into()).collect();
 
-        Ok(Workflow {
-            workflow_id: wf_row.workflow_id,
-            workflow_name: wf_row.workflow_name,
-            workflow_version: wf_row.workflow_version,
-            status: serde_json::from_value(Value::String(wf_row.status))
-                .unwrap_or(WorkflowStatus::Running),
-            input: wf_row.input,
-            output: wf_row.output,
-            tasks,
-            correlation_id: wf_row.correlation_id,
-            start_time: wf_row.start_time.timestamp_millis(),
-            end_time: wf_row.end_time.map(|t| t.timestamp_millis()),
-            update_time: wf_row.update_time.timestamp_millis(),
-            created_by: wf_row.created_by,
-            updated_by: None,
-            reason_for_incompletion: wf_row.reason_for_incompletion,
-            workflow_definition: wf_row
-                .workflow_def
-                .and_then(|v| serde_json::from_value(v).ok()),
-            priority: wf_row.priority,
-            variables: wf_row
-                .variables
-                .as_object()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .collect(),
-            failed_reference_task_names: vec![],
-            owner_app: None,
-            parent_workflow_id: None,
-            parent_workflow_task_id: None,
-            re_run_from_workflow_id: None,
-            event: None,
-            task_to_domain: HashMap::new(),
-            failed_task_names: vec![],
-            external_input_payload_storage_path: None,
-            external_output_payload_storage_path: None,
-            last_retried_time: None,
-            history: vec![],
-            idempotency_key: None,
-            rate_limit_key: None,
-            rate_limited: None,
-        })
+        Ok(workflow_from_row(wf_row, tasks))
     }
 
+    /// End a workflow and everything it still has open. Does nothing when it
+    /// already ended without completing.
     pub async fn terminate_workflow(
         &self,
         workflow_id: &str,
         reason: Option<&str>,
     ) -> Result<(), EngineError> {
-        let db = self.shards.shard_for(workflow_id);
-
-        let result = sqlx::query(
-            "UPDATE workflow SET status = 'TERMINATED', end_time = NOW(), update_time = NOW(), reason_for_incompletion = $2 WHERE workflow_id = $1 AND status = 'RUNNING'",
+        let ended: Option<Option<String>> = sqlx::query_scalar(
+            "UPDATE workflow SET status = 'TERMINATED', end_time = NOW(), update_time = NOW(), reason_for_incompletion = $2 \
+             WHERE workflow_id = $1 AND status IN ('RUNNING', 'PAUSED') RETURNING parent_workflow_id",
         )
         .bind(workflow_id)
         .bind(reason)
-        .execute(db)
+        .fetch_optional(self.shards.shard_for(workflow_id))
         .await
         .map_err(|e| {
             tracing::error!(workflow_id = %workflow_id, error = %e, "DB error terminating workflow");
             EngineError::Database(e.to_string())
         })?;
-
-        if result.rows_affected() == 0 {
-            tracing::error!(workflow_id = %workflow_id, "Terminate called but no RUNNING workflow found");
-            return Err(EngineError::NotFound(format!(
-                "Running workflow not found: {workflow_id}"
-            )));
-        }
-
-        sqlx::query(
-            "UPDATE task SET status = 'CANCELED', end_time = NOW(), update_time = NOW() WHERE workflow_instance_id = $1 AND status IN ('SCHEDULED', 'IN_PROGRESS')",
-        )
-        .bind(workflow_id)
-        .execute(db)
-        .await
-        .map_err(|e| EngineError::Database(e.to_string()))?;
-
+        let Some(parent) = ended else {
+            return match self.current_status(workflow_id).await? {
+                WorkflowStatus::Completed => Err(EngineError::InvalidState(
+                    "Cannot terminate a COMPLETED workflow.".into(),
+                )),
+                _ => Ok(()),
+            };
+        };
+        self.cancel_open_tasks(workflow_id, reason).await?;
+        self.store_output(workflow_id).await?;
+        self.publish_agent_events(workflow_id).await;
         tracing::info!(workflow_id = %workflow_id, "Workflow terminated");
+
+        // A parent that still waits for this workflow fails or moves on.
+        if let Some(parent) = parent
+            && let Err(e) = Box::pin(self.advance_workflow(&parent)).await
+        {
+            tracing::warn!(workflow_id = %parent, error = %e, "Could not advance the parent of a terminated workflow, sweeper will retry");
+        }
         Ok(())
     }
 
+    async fn current_status(&self, workflow_id: &str) -> Result<WorkflowStatus, EngineError> {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM workflow WHERE workflow_id = $1")
+                .bind(workflow_id)
+                .fetch_optional(self.shards.shard_for(workflow_id))
+                .await
+                .map_err(|e| EngineError::Database(e.to_string()))?;
+        status
+            .and_then(|s| serde_json::from_value(Value::String(s)).ok())
+            .ok_or_else(|| not_found(workflow_id))
+    }
+
     pub async fn pause_workflow(&self, workflow_id: &str) -> Result<(), EngineError> {
-        let db = self.shards.shard_for(workflow_id);
         let result = sqlx::query(
             "UPDATE workflow SET status = 'PAUSED', update_time = NOW() WHERE workflow_id = $1 AND status = 'RUNNING'",
         )
         .bind(workflow_id)
-        .execute(db)
+        .execute(self.shards.shard_for(workflow_id))
         .await
         .map_err(|e| EngineError::Database(e.to_string()))?;
 
         if result.rows_affected() == 0 {
-            return Err(EngineError::NotFound(format!(
-                "Running workflow not found: {workflow_id}"
-            )));
+            let wf = self.get_workflow_status(workflow_id, false).await?;
+            if has_ended(&wf.status) {
+                return Err(EngineError::InvalidState(format!(
+                    "Workflow {}.{}/{workflow_id} has ended, status cannot be updated.",
+                    wf.workflow_name, wf.workflow_version
+                )));
+            }
+        } else {
+            self.publish_agent_pause(workflow_id).await;
         }
         Ok(())
     }
@@ -212,9 +297,13 @@ impl WorkflowEngine {
         .map_err(|e| EngineError::Database(e.to_string()))?;
 
         if result.rows_affected() == 0 {
-            return Err(EngineError::NotFound(format!(
-                "Paused workflow not found: {workflow_id}"
-            )));
+            let status = self.current_status(workflow_id).await?;
+            if has_ended(&status) {
+                return Err(EngineError::InvalidState(format!(
+                    "The workflow {workflow_id} is not PAUSED so cannot resume. Current status is {status}"
+                )));
+            }
+            return Ok(());
         }
 
         // Re-advance to schedule any pending tasks that were frozen during pause
@@ -224,9 +313,11 @@ impl WorkflowEngine {
 
         // Re-enqueue any SCHEDULED worker tasks that may have been orphaned
         let orphans: Vec<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT task_id, task_def_name, domain FROM task \
-             WHERE workflow_instance_id = $1 AND status = 'SCHEDULED' AND enqueue_at IS NULL \
-             AND task_type NOT IN ('FORK','FORK_JOIN','JOIN','DECISION','SWITCH','SUB_WORKFLOW','DO_WHILE','TERMINATE','SET_VARIABLE','WAIT','LAMBDA','INLINE','EVENT','DYNAMIC','DYNAMIC_FORK_JOIN','FORK_JOIN_DYNAMIC')",
+            concat!(
+                "SELECT task_id, task_def_name, domain FROM task \
+                 WHERE workflow_instance_id = $1 AND status = 'SCHEDULED' AND enqueue_at IS NULL AND task_type NOT IN ",
+                super::system_task_types!()
+            ),
         )
         .bind(workflow_id)
         .fetch_all(db)
@@ -236,231 +327,14 @@ impl WorkflowEngine {
         for (task_id, task_def_name, domain) in &orphans {
             let _ = self.set_task_routing(task_id, workflow_id).await;
             let queue_name = super::queue_name_for(task_def_name, domain.as_deref());
-            let _ = self.queue.enqueue(&queue_name, task_id).await;
+            let _ = self.enqueue_task(&queue_name, task_id).await;
         }
 
         tracing::info!(workflow_id = %workflow_id, re_queued = orphans.len(), "Workflow resumed");
         Ok(())
     }
 
-    pub async fn restart_workflow(&self, workflow_id: &str) -> Result<String, EngineError> {
-        let wf = self.get_workflow(workflow_id).await?;
-        let def = self
-            .get_workflow_def(&wf.workflow_name, Some(wf.workflow_version))
-            .await?;
-        let new_id = Uuid::new_v4().to_string();
-        let now = Utc::now();
-        let db = self.shards.shard_for(&new_id);
-
-        sqlx::query(
-            "INSERT INTO workflow (workflow_id, workflow_name, workflow_version, status, input, correlation_id, start_time, update_time, priority, workflow_def)
-             VALUES ($1, $2, $3, 'RUNNING', $4, $5, $6, $6, $7, $8)",
-        )
-        .bind(&new_id)
-        .bind(&wf.workflow_name)
-        .bind(wf.workflow_version)
-        .bind(&wf.input)
-        .bind(&wf.correlation_id)
-        .bind(now)
-        .bind(wf.priority)
-        .bind(serde_json::to_value(&def).ok())
-        .execute(db)
-        .await
-        .map_err(|e| EngineError::Database(e.to_string()))?;
-
-        self.schedule_tasks(&new_id, &def.tasks, &wf.input, 0)
-            .await?;
-
-        tracing::info!(workflow_id = %new_id, original_id = %workflow_id, "Workflow restarted as new execution");
-        Ok(new_id)
-    }
-
-    pub async fn retry_workflow(&self, workflow_id: &str) -> Result<String, EngineError> {
-        let wf = self.get_workflow(workflow_id).await?;
-        if wf.status != WorkflowStatus::Failed {
-            tracing::error!(workflow_id = %workflow_id, status = ?wf.status, "Retry called on non-FAILED workflow");
-            return Err(EngineError::InvalidState(
-                "Can only retry FAILED workflows".into(),
-            ));
-        }
-        let def = self
-            .get_workflow_def(&wf.workflow_name, Some(wf.workflow_version))
-            .await?;
-        let new_id = Uuid::new_v4().to_string();
-        let now = Utc::now();
-        let db = self.shards.shard_for(&new_id);
-
-        sqlx::query(
-            "INSERT INTO workflow (workflow_id, workflow_name, workflow_version, status, input, correlation_id, start_time, update_time, priority, workflow_def)
-             VALUES ($1, $2, $3, 'RUNNING', $4, $5, $6, $6, $7, $8)",
-        )
-        .bind(&new_id)
-        .bind(&wf.workflow_name)
-        .bind(wf.workflow_version)
-        .bind(&wf.input)
-        .bind(&wf.correlation_id)
-        .bind(now)
-        .bind(wf.priority)
-        .bind(serde_json::to_value(&def).ok())
-        .execute(db)
-        .await
-        .map_err(|e| EngineError::Database(e.to_string()))?;
-
-        self.schedule_tasks(&new_id, &def.tasks, &wf.input, 0)
-            .await?;
-
-        tracing::info!(workflow_id = %new_id, original_id = %workflow_id, "Workflow retried as new execution");
-        Ok(new_id)
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub async fn search_workflows(
-        &self,
-        status: Option<&str>,
-        name: Option<&str>,
-        free_text: Option<&str>,
-        query: Option<&str>,
-        start: i64,
-        size: i64,
-        tags: Option<&[String]>,
-    ) -> Result<SearchResult<WorkflowSummary>, EngineError> {
-        self.search_workflows_with_cursor(
-            status, name, free_text, query, start, size, tags, None, false,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn search_workflows_with_cursor(
-        &self,
-        status: Option<&str>,
-        name: Option<&str>,
-        free_text: Option<&str>,
-        query: Option<&str>,
-        start: i64,
-        size: i64,
-        tags: Option<&[String]>,
-        cursor: Option<&str>,
-        root_only: bool,
-    ) -> Result<SearchResult<WorkflowSummary>, EngineError> {
-        let mut where_clause = String::from(" WHERE 1=1");
-        where_clause.push_str(&search_query::workflow_conditions(query)?);
-        if root_only {
-            where_clause.push_str(" AND parent_workflow_id IS NULL");
-        }
-        if let Some(s) = status {
-            where_clause.push_str(&format!(" AND status = '{}'", s.replace('\'', "")));
-        }
-        if let Some(n) = name {
-            where_clause.push_str(&format!(" AND workflow_name = '{}'", n.replace('\'', "")));
-        }
-        if let Some(ft) = search_query::free_text(free_text) {
-            let safe = ft.replace('\'', "");
-            where_clause.push_str(&format!(
-                " AND (workflow_name ILIKE '%{safe}%' OR correlation_id ILIKE '%{safe}%' OR workflow_id ILIKE '%{safe}%')"
-            ));
-        }
-        if let Some(tag_list) = tags {
-            for tag in tag_list {
-                let safe = tag.replace(['\'', '"'], "");
-                where_clause.push_str(&format!(" AND tags @> '[\"{safe}\"]'::jsonb"));
-            }
-        }
-
-        // Cursor-based keyset pagination: decode (start_time_ms, workflow_id) from cursor
-        let cursor_decoded = cursor.and_then(|c| {
-            let decoded = String::from_utf8(base64_decode(c.as_bytes())?).ok()?;
-            let v: serde_json::Value = serde_json::from_str(&decoded).ok()?;
-            let t = v.get("t")?.as_i64()?;
-            let id = v.get("id")?.as_str()?.to_string();
-            Some((t, id))
-        });
-
-        if let Some((cursor_time_ms, cursor_id)) = &cursor_decoded {
-            // Convert milliseconds to a safe timestamp string for keyset pagination
-            let ts = chrono::DateTime::from_timestamp_millis(*cursor_time_ms);
-            if let Some(ts) = ts {
-                let ts_str = ts.format("%Y-%m-%d %H:%M:%S%.6f%z").to_string();
-                let safe_id = cursor_id.replace('\'', "");
-                where_clause.push_str(&format!(
-                    " AND (start_time, workflow_id) < ('{ts_str}'::timestamptz, '{safe_id}')"
-                ));
-            }
-        }
-
-        let select_cols = "SELECT workflow_id, workflow_name, workflow_version, status, start_time, end_time, input::text, output::text, correlation_id, priority, parent_workflow_id FROM workflow";
-
-        // Use read replicas for search queries
-        let read_shards = self.shards.read_shards();
-
-        // For cursor-based pagination, we don't use OFFSET
-        let effective_offset = if cursor_decoded.is_some() { 0 } else { start };
-        let fetch_size = size + effective_offset;
-        let count_query = format!("SELECT COUNT(*) FROM workflow{where_clause}");
-        let data_query = format!(
-            "{select_cols}{where_clause} ORDER BY start_time DESC, workflow_id DESC LIMIT {fetch_size} OFFSET 0"
-        );
-
-        let futs: Vec<_> = read_shards
-            .iter()
-            .map(|shard| {
-                // Safe as SQL: the conditions hold no unescaped quotes from outside
-                let cq = count_query.clone();
-                let dq = data_query.clone();
-                async move {
-                    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(cq))
-                        .fetch_one(shard)
-                        .await
-                        .map_err(|e| EngineError::Database(e.to_string()))?;
-                    let rows = sqlx::query_as::<_, WorkflowSummaryRow>(sqlx::AssertSqlSafe(dq))
-                        .fetch_all(shard)
-                        .await
-                        .map_err(|e| EngineError::Database(e.to_string()))?;
-                    Ok::<_, EngineError>((count, rows))
-                }
-            })
-            .collect();
-
-        let results = join_all(futs).await;
-        let mut total: i64 = 0;
-        let mut all_results: Vec<WorkflowSummary> = Vec::new();
-        for result in results {
-            let (count, rows) = result?;
-            total += count;
-            all_results.extend(rows.into_iter().map(|r| r.into()));
-        }
-
-        // Sort merged results and apply pagination
-        all_results.sort_by(|a, b| {
-            b.start_time
-                .cmp(&a.start_time)
-                .then_with(|| b.workflow_id.cmp(&a.workflow_id))
-        });
-        let skip = if cursor_decoded.is_some() {
-            0
-        } else {
-            start as usize
-        };
-        let paged: Vec<WorkflowSummary> = all_results
-            .into_iter()
-            .skip(skip)
-            .take(size as usize)
-            .collect();
-
-        // Build next cursor from the last result
-        let next_cursor = paged.last().and_then(|last| {
-            let t = last.start_time.as_ref()?.parse::<i64>().ok()?;
-            let cursor_json = serde_json::json!({"t": t, "id": &last.workflow_id});
-            Some(base64_encode(cursor_json.to_string().as_bytes()))
-        });
-
-        Ok(SearchResult {
-            total_hits: total,
-            results: paged,
-            next_cursor,
-        })
-    }
-
     pub async fn workflow_stats(&self) -> Result<HashMap<String, i64>, EngineError> {
         let futs: Vec<_> = self
             .shards
@@ -616,9 +490,9 @@ impl WorkflowEngine {
             })?;
 
             for (wf_id,) in &rows {
-                tracing::warn!(workflow_id = %wf_id, "SLA breach detected, failing workflow");
+                tracing::warn!(workflow_id = %wf_id, "Workflow passed its deadline, timing it out");
                 if let Err(e) = self
-                    .fail_workflow(wf_id, Some("SLA deadline breached"), "TIMED_OUT")
+                    .fail_workflow(wf_id, Some("Workflow timed out"), "TIMED_OUT")
                     .await
                 {
                     tracing::error!(workflow_id = %wf_id, error = %e, "Failed to fail SLA-breached workflow");
@@ -631,84 +505,55 @@ impl WorkflowEngine {
         Ok(breached)
     }
 
-    pub async fn rerun_workflow(
-        &self,
-        workflow_id: &str,
-        req: &RerunWorkflowRequest,
-    ) -> Result<String, EngineError> {
-        let wf = self.get_workflow(workflow_id).await?;
-        let new_id = req
-            .re_run_from_workflow_id
-            .clone()
-            .unwrap_or_else(|| Uuid::new_v4().to_string());
-
-        let input = match &req.workflow_input {
-            Some(m) => serde_json::to_value(m).unwrap_or(wf.input.clone()),
-            None => wf.input.clone(),
-        };
-        let def = self
-            .get_workflow_def(&wf.workflow_name, Some(wf.workflow_version))
-            .await?;
-        let now = Utc::now();
-        let db = self.shards.shard_for(&new_id);
-
-        sqlx::query(
-            "INSERT INTO workflow (workflow_id, workflow_name, workflow_version, status, input, correlation_id, start_time, update_time, priority, workflow_def)
-             VALUES ($1, $2, $3, 'RUNNING', $4, $5, $6, $6, $7, $8)",
-        )
-        .bind(&new_id)
-        .bind(&wf.workflow_name)
-        .bind(wf.workflow_version)
-        .bind(&input)
-        .bind(&req.correlation_id)
-        .bind(now)
-        .bind(wf.priority)
-        .bind(serde_json::to_value(&def).ok())
-        .execute(db)
-        .await
-        .map_err(|e| EngineError::Database(e.to_string()))?;
-
-        let from_task = req.re_run_from_task_id.as_deref();
-        let start_seq = if let Some(task_ref) = from_task {
-            def.tasks
-                .iter()
-                .position(|t| t.task_reference_name == task_ref)
-                .unwrap_or(0) as i32
-        } else {
-            0
-        };
-
-        self.schedule_tasks(&new_id, &def.tasks[start_seq as usize..], &input, start_seq)
-            .await?;
-
-        Ok(new_id)
-    }
-
+    /// Mark a task as skipped before the workflow gets to it.
     pub async fn skip_task(
         &self,
         workflow_id: &str,
         task_reference_name: &str,
         req: &SkipTaskRequest,
     ) -> Result<(), EngineError> {
+        let wf = self.get_workflow(workflow_id).await?;
+        if has_ended(&wf.status) {
+            return Err(EngineError::InvalidState(format!(
+                "Workflow {workflow_id} is not running so the task referenced by {task_reference_name} cannot be skipped"
+            )));
+        }
+        if !wf
+            .workflow_definition
+            .as_ref()
+            .is_some_and(|d| super::retry::find_task(&d.tasks, task_reference_name).is_some())
+        {
+            return Err(EngineError::InvalidInput(format!(
+                "The task referenced by {task_reference_name} does not exist in the WorkflowDefinition {}",
+                wf.workflow_name
+            )));
+        }
+        if wf
+            .tasks
+            .iter()
+            .any(|t| t.reference_task_name == task_reference_name)
+        {
+            return Err(EngineError::InvalidState(format!(
+                "The task referenced {task_reference_name} has already been processed, cannot be skipped"
+            )));
+        }
         let task_id = Uuid::new_v4().to_string();
         let now = Utc::now();
-        let output = match &req.task_output {
-            Some(m) => {
-                serde_json::to_value(m).unwrap_or_else(|_| Value::Object(Default::default()))
-            }
-            None => Value::Object(Default::default()),
-        };
+        let output = serde_json::json!(req.task_output.clone().unwrap_or_default());
+        let input = serde_json::json!(req.task_input.clone().unwrap_or_default());
         let db = self.shards.shard_for(workflow_id);
 
         sqlx::query(
-            "INSERT INTO task (task_id, workflow_instance_id, task_type, task_def_name, reference_task_name, status, output_data, scheduled_time, start_time, end_time, update_time, seq)
-             VALUES ($1, $2, 'SKIPPED', $3, $3, 'SKIPPED', $4, $5, $5, $5, $5, 0)"
+            "INSERT INTO task (task_id, workflow_instance_id, task_type, task_def_name, reference_task_name, status, output_data, scheduled_time, start_time, end_time, update_time, input_data, seq)
+             VALUES ($1, $2, 'SKIPPED', $3, $3, 'SKIPPED', $4, $5, $5, $5, $5, $6, \
+                 (SELECT COALESCE(MAX(seq) + 1, 0) FROM task WHERE workflow_instance_id = $2))",
         )
         .bind(&task_id)
         .bind(workflow_id)
         .bind(task_reference_name)
         .bind(&output)
         .bind(now)
+        .bind(&input)
         .execute(db)
         .await
         .map_err(|e| EngineError::Database(e.to_string()))?;
@@ -813,11 +658,15 @@ impl WorkflowEngine {
         let db = self.shards.shard_for(workflow_id);
 
         if archive {
-            sqlx::query("UPDATE workflow SET status = 'TERMINATED' WHERE workflow_id = $1")
-                .bind(workflow_id)
-                .execute(db)
-                .await
-                .map_err(|e| EngineError::Database(e.to_string()))?;
+            let result =
+                sqlx::query("UPDATE workflow SET status = 'TERMINATED' WHERE workflow_id = $1")
+                    .bind(workflow_id)
+                    .execute(db)
+                    .await
+                    .map_err(|e| EngineError::Database(e.to_string()))?;
+            if result.rows_affected() == 0 {
+                return Err(not_found(workflow_id));
+            }
         } else {
             let result = sqlx::query("DELETE FROM workflow WHERE workflow_id = $1")
                 .bind(workflow_id)
@@ -825,9 +674,7 @@ impl WorkflowEngine {
                 .await
                 .map_err(|e| EngineError::Database(e.to_string()))?;
             if result.rows_affected() == 0 {
-                return Err(EngineError::NotFound(format!(
-                    "Workflow not found: {workflow_id}"
-                )));
+                return Err(not_found(workflow_id));
             }
         }
         Ok(())
@@ -850,53 +697,9 @@ impl WorkflowEngine {
                     .fetch_optional(db)
                     .await
                     .map_err(|e| EngineError::Database(e.to_string()))?
-                    .ok_or_else(|| {
-                        EngineError::NotFound(format!("Workflow not found: {workflow_id}"))
-                    })?;
+                    .ok_or_else(|| not_found(workflow_id))?;
 
-            Ok(Workflow {
-                workflow_id: wf_row.workflow_id,
-                workflow_name: wf_row.workflow_name,
-                workflow_version: wf_row.workflow_version,
-                status: serde_json::from_value(Value::String(wf_row.status))
-                    .unwrap_or(WorkflowStatus::Running),
-                input: wf_row.input,
-                output: wf_row.output,
-                tasks: vec![],
-                correlation_id: wf_row.correlation_id,
-                start_time: wf_row.start_time.timestamp_millis(),
-                end_time: wf_row.end_time.map(|t| t.timestamp_millis()),
-                update_time: wf_row.update_time.timestamp_millis(),
-                created_by: wf_row.created_by,
-                updated_by: None,
-                reason_for_incompletion: wf_row.reason_for_incompletion,
-                workflow_definition: wf_row
-                    .workflow_def
-                    .and_then(|v| serde_json::from_value(v).ok()),
-                priority: wf_row.priority,
-                variables: wf_row
-                    .variables
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect(),
-                failed_reference_task_names: vec![],
-                owner_app: None,
-                parent_workflow_id: None,
-                parent_workflow_task_id: None,
-                re_run_from_workflow_id: None,
-                event: None,
-                task_to_domain: HashMap::new(),
-                failed_task_names: vec![],
-                external_input_payload_storage_path: None,
-                external_output_payload_storage_path: None,
-                last_retried_time: None,
-                history: vec![],
-                idempotency_key: None,
-                rate_limit_key: None,
-                rate_limited: None,
-            })
+            Ok(workflow_from_row(wf_row, vec![]))
         }
     }
 

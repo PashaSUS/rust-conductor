@@ -176,7 +176,7 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
 
     let tag = |t: &str| vec![t.to_string()];
 
-    let paths = PathsBuilder::new()
+    let paths = crate::swagger_compat::describe(PathsBuilder::new())
         // ── Health ──
         .path(
             "/health",
@@ -526,11 +526,13 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
                     OperationBuilder::new()
                         .tags(Some(tag("workflow")))
                         .summary(Some("Restart workflow"))
-                        .description(Some("Restarts a completed/failed workflow from the beginning, deleting all existing tasks"))
+                        .description(Some("Starts an ended workflow again from the beginning, with the same id and input. Its tasks are deleted."))
                         .operation_id(Some("restartWorkflow"))
                         .parameter(path_param("workflowId", "Workflow instance ID"))
-                        .response("200", ok())
+                        .parameter(query_param("useLatestDefinitions", "Use the latest version of the definition (default: false)"))
+                        .response("204", no_content())
                         .response("404", not_found())
+                        .response("409", conflict())
                         .build(),
                 )
                 .build(),
@@ -543,10 +545,11 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
                     OperationBuilder::new()
                         .tags(Some(tag("workflow")))
                         .summary(Some("Retry workflow"))
-                        .description(Some("Retries a failed workflow by re-scheduling all failed tasks"))
+                        .description(Some("Continues a failed workflow by running its last failed tasks again"))
                         .operation_id(Some("retryWorkflow"))
                         .parameter(path_param("workflowId", "Workflow instance ID"))
-                        .response("200", ok())
+                        .parameter(query_param("resumeSubworkflowTasks", "Retry inside failed child workflows instead of starting new ones (default: false)"))
+                        .response("204", no_content())
                         .response("404", not_found())
                         .response("409", conflict())
                         .build(),
@@ -561,11 +564,11 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
                     OperationBuilder::new()
                         .tags(Some(tag("workflow")))
                         .summary(Some("Rerun workflow"))
-                        .description(Some("Re-runs a workflow from a specific task or from the beginning with new input. Returns the new workflow ID."))
+                        .description(Some("Runs an ended workflow again from a task, or from the beginning, with new input if given. It keeps its id, which is returned."))
                         .operation_id(Some("rerunWorkflow"))
                         .parameter(path_param("workflowId", "Workflow instance ID"))
                         .request_body(Some(ref_body("RerunWorkflowRequest")))
-                        .response("200", ok_json("New workflow ID (string)"))
+                        .response("200", ok_str("Workflow ID"))
                         .response("404", not_found())
                         .build(),
                 )
@@ -1381,7 +1384,7 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
         )
     ;
     // Smaller operations: method, path, tag, summary, query parameters, body, response.
-    let search = &["start", "size", "freeText", "query"][..];
+    let search = &["start", "size", "sort", "freeText", "query"][..];
     let ids = || Some(str_arr_body());
     let paths = [
         (

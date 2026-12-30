@@ -120,7 +120,9 @@ export const BUILTIN_TEMPLATES: Template[] = [
               name: "check_result",
               taskReferenceName: "check",
               type: "SWITCH",
-              caseExpression: "$.attempt.status === 'COMPLETED' ? 'success' : 'retry'",
+              evaluatorType: "javascript",
+              expression: "$.status === 'COMPLETED' ? 'success' : 'retry'",
+              inputParameters: { status: "${attempt.status}" },
               decisionCases: {
                 success: [
                   { name: "noop_success", taskReferenceName: "success_marker", type: "TERMINATE", inputParameters: { terminationStatus: "COMPLETED" } },
@@ -169,16 +171,18 @@ export const BUILTIN_TEMPLATES: Template[] = [
       description: "Human approval workflow with timeout",
       tasks: [
         { name: "prepare_request", taskReferenceName: "prepare", type: "SIMPLE", inputParameters: { request: "${workflow.input.request}" } },
-        { name: "notify_approver", taskReferenceName: "notify", type: "EVENT", inputParameters: { sink: "conductor:approval_requests", approver: "${workflow.input.approver}" } },
+        { name: "notify_approver", taskReferenceName: "notify", type: "EVENT", sink: "conductor:approval_requests", inputParameters: { approver: "${workflow.input.approver}" } },
         { name: "wait_for_approval", taskReferenceName: "approval_wait", type: "WAIT", inputParameters: { duration: "${workflow.input.timeoutMinutes}m" } },
         {
           name: "check_approval",
           taskReferenceName: "check_approval",
           type: "SWITCH",
-          caseExpression: "$.approval_wait.output.approved === true ? 'approved' : 'rejected'",
+          evaluatorType: "javascript",
+          expression: "$.approved === true ? 'approved' : 'rejected'",
+          inputParameters: { approved: "${approval_wait.output.approved}" },
           decisionCases: {
             approved: [{ name: "execute_action", taskReferenceName: "execute", type: "SIMPLE", inputParameters: { action: "${workflow.input.action}" } }],
-            rejected: [{ name: "notify_rejection", taskReferenceName: "reject_notify", type: "EVENT", inputParameters: { sink: "conductor:rejections" } }],
+            rejected: [{ name: "notify_rejection", taskReferenceName: "reject_notify", type: "EVENT", sink: "conductor:rejections" }],
           },
           defaultCase: [],
         },

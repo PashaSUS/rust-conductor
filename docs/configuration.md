@@ -65,6 +65,28 @@ All configuration is done through environment variables. Below is the complete l
 | `RATE_LIMIT_MAX_REQUESTS` | `1000` | Token bucket capacity per client IP |
 | `RATE_LIMIT_WINDOW_SECS` | `60` | Refill window in seconds |
 
+## AI Models
+
+Agents and the `LLM_*` tasks can use a provider once its key is set. `GET /api/providers/status` shows which ones are.
+
+| Provider | Key | Other address |
+|----------|-----|---------------|
+| `openai` | `OPENAI_API_KEY` | `OPENAI_BASE_URL` |
+| `anthropic` | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` |
+| `gemini` | `GEMINI_API_KEY` | `GEMINI_BASE_URL` |
+| `azureopenai` | `AZURE_OPENAI_API_KEY` | `AZURE_OPENAI_BASE_URL` (required) |
+| `mistral` | `MISTRAL_API_KEY` | `MISTRAL_BASE_URL` |
+| `cohere` | `COHERE_API_KEY` | `COHERE_BASE_URL` |
+| `grok` | `XAI_API_KEY` | `GROK_BASE_URL` |
+| `perplexity` | `PERPLEXITY_API_KEY` | `PERPLEXITY_BASE_URL` |
+| `huggingface` | `HUGGINGFACE_API_KEY` | `HUGGINGFACE_BASE_URL` |
+| `ollama` | — | `OLLAMA_BASE_URL` (`http://localhost:11434`) |
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `AGENT_DEFAULT_MODEL` | — | Model for agents of other frameworks that name none, as `provider/model` |
+| `CONDUCTOR_A2A_CALLBACK_URL` | — | Address of this server for agents elsewhere, so that they can report back instead of being asked |
+
 ## Engine Tuning
 
 | Variable | Default | Description |

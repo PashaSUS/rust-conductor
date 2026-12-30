@@ -1,22 +1,35 @@
 mod admin;
 mod advance;
 mod advanced;
+pub(crate) mod agent;
 mod bulk_ops;
+pub(crate) mod env_store;
 mod error;
 mod events;
 mod execution;
 pub(crate) mod expression;
+pub mod files;
+mod jq;
 mod metadata;
+pub mod payloads;
+mod rerun;
 mod retry;
 mod rows;
+pub mod schedule_api;
 mod scheduler;
+mod schemas;
 mod script;
+pub mod search;
 mod search_query;
 pub mod shard;
+pub mod signals;
 mod sweeper;
 pub(crate) mod system_tasks;
 mod task_ops;
+mod validation;
+mod waits;
 mod workflow_ops;
+pub mod workflow_test;
 
 #[cfg(test)]
 mod tests;
@@ -27,7 +40,13 @@ use crate::store::redis::ShardedRedis;
 #[cfg(not(feature = "kafka"))]
 use crate::store::redis_queue::RedisTaskQueue;
 pub use error::EngineError;
+pub(crate) use error::error_body;
 pub use shard::ShardedPool;
+pub(crate) use task_ops::parse_task_status;
+pub(crate) use validation::{
+    check_start, check_task_def, check_task_defs, check_task_update, check_workflow_def,
+    check_workflow_defs,
+};
 
 use crate::models::*;
 use std::num::NonZeroUsize;
@@ -46,7 +65,6 @@ pub(crate) fn is_task_terminal(status: &TaskStatus) -> bool {
     )
 }
 
-#[cfg(test)]
 pub(crate) fn is_task_successful(status: &TaskStatus) -> bool {
     matches!(
         status,
@@ -75,6 +93,22 @@ pub(crate) fn queue_name_for(task_type: &str, domain: Option<&str>) -> String {
     }
 }
 
+/// Task types the engine runs itself, as an SQL list. No worker polls for them.
+macro_rules! system_task_types {
+    () => {
+        "('FORK','FORK_JOIN','JOIN','DECISION','SWITCH','SUB_WORKFLOW','DO_WHILE','TERMINATE','SET_VARIABLE',\
+          'WAIT','HUMAN','NOOP','START_WORKFLOW','JSON_JQ_TRANSFORM','LAMBDA','INLINE','EVENT','MAP',\
+          'WAIT_FOR_SIGNAL','DYNAMIC','DYNAMIC_FORK_JOIN','FORK_JOIN_DYNAMIC',\
+          'LLM_CHAT_COMPLETE','LLM_TEXT_COMPLETE','PLAN_AND_COMPILE','PLANNER_CONTEXT_FETCH','LIST_API_TOOLS',\
+          'LIST_MCP_TOOLS','CALL_MCP_TOOL','AGENT','GET_AGENT_CARD','CANCEL_AGENT')"
+    };
+}
+pub(crate) use system_task_types;
+
+/// Domain of a workflow that only runs to test its definition. Its tasks are
+/// never queued, so no worker gets them.
+pub(crate) const TEST_DOMAIN: &str = "conductor-workflow-test";
+
 /// Redis hash key that maps task_id → workflow_instance_id for O(1) shard
 /// routing.  Populated at task-queue time, deleted on terminal status.
 const TASK_ROUTING_KEY: &str = "conductor:task_routing";
@@ -94,6 +128,11 @@ pub struct WorkflowEngine {
     wf_def_cache: std::sync::Arc<Mutex<lru::LruCache<(String, i32), WorkflowDef>>>,
     /// In-memory LRU cache for task definitions.
     task_def_cache: std::sync::Arc<Mutex<lru::LruCache<String, TaskDef>>>,
+    /// Wakes the scheduler when schedules change.
+    schedule_changed: std::sync::Arc<tokio::sync::Notify>,
+    /// Workflows with a task that ended while it was being scheduled, although
+    /// tasks of its type normally report back later.
+    ended_early: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Sweeper configuration.
     pub(crate) sweeper_min_interval_secs: u64,
     pub(crate) sweeper_max_interval_secs: u64,
@@ -142,6 +181,8 @@ impl WorkflowEngine {
             external_storage,
             wf_def_cache: std::sync::Arc::new(Mutex::new(lru::LruCache::new(cap))),
             task_def_cache: std::sync::Arc::new(Mutex::new(lru::LruCache::new(cap))),
+            schedule_changed: Default::default(),
+            ended_early: Default::default(),
             sweeper_min_interval_secs: 10,
             sweeper_max_interval_secs: 60,
         }
@@ -152,6 +193,17 @@ impl WorkflowEngine {
         self.sweeper_min_interval_secs = min_secs;
         self.sweeper_max_interval_secs = max_secs;
         self
+    }
+
+    /// Hand a task to the workers that poll this queue.
+    pub(crate) async fn enqueue_task(&self, queue_name: &str, task_id: &str) -> Result<(), String> {
+        if queue_name
+            .split_once(':')
+            .is_some_and(|(domain, _)| domain == TEST_DOMAIN)
+        {
+            return Ok(());
+        }
+        self.queue.enqueue(queue_name, task_id).await
     }
 
     // ── Task-shard routing helpers ─────────────────────────────────────

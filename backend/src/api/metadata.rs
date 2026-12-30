@@ -1,7 +1,9 @@
 use actix_web::{HttpResponse, web};
 use std::collections::BTreeMap;
 
-use crate::engine::WorkflowEngine;
+use crate::engine::{
+    WorkflowEngine, check_task_def, check_task_defs, check_workflow_def, check_workflow_defs,
+};
 use crate::models::{
     BulkResponse, InstantiateTemplateRequest, TaskDef, WorkflowDef, WorkflowDefSummary,
     WorkflowTemplate,
@@ -57,6 +59,7 @@ async fn register_workflow_def(
     query: web::Query<OverwriteQuery>,
     body: web::Json<WorkflowDef>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
+    check_workflow_def(&body, "registerWorkflowDef")?;
     let def = if query.overwrite.unwrap_or(false) {
         engine.register_workflow_def(&body).await?
     } else {
@@ -115,20 +118,19 @@ async fn latest_workflow_defs(
 
 async fn update_workflow_defs(
     engine: web::Data<WorkflowEngine>,
-    body: web::Json<Vec<WorkflowDef>>,
+    body: web::Json<super::OneOrMany<WorkflowDef>>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
+    check_workflow_defs(&body, "updateWorkflowDef")?;
     let mut response = BulkResponse::default();
     for def in body.iter() {
         match engine.register_workflow_def(def).await {
             Ok(_) => {
-                response
-                    .bulk_successful_results
-                    .push(format!("{}:{}", def.name, def.version));
+                response.bulk_successful_results.push(def.name.clone());
             }
             Err(e) => {
                 response
                     .bulk_error_results
-                    .insert(format!("{}:{}", def.name, def.version), e.to_string());
+                    .insert(def.name.clone(), e.to_string());
             }
         }
     }
@@ -163,8 +165,9 @@ async fn delete_workflow_def(
 
 async fn register_task_defs(
     engine: web::Data<WorkflowEngine>,
-    body: web::Json<Vec<TaskDef>>,
+    body: web::Json<super::OneOrMany<TaskDef>>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
+    check_task_defs(&body, "registerTaskDef")?;
     let mut result = Vec::new();
     for def in body.iter() {
         result.push(engine.register_task_def(def).await?);
@@ -176,6 +179,7 @@ async fn update_task_def(
     engine: web::Data<WorkflowEngine>,
     body: web::Json<TaskDef>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
+    check_task_def(&body, "updateTaskDef")?;
     let def = engine.register_task_def(&body).await?;
     Ok(HttpResponse::Ok().json(def))
 }
@@ -257,6 +261,7 @@ async fn validate_workflow(
     engine: web::Data<WorkflowEngine>,
     body: web::Json<WorkflowDef>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
+    check_workflow_def(&body, "validateWorkflowDef")?;
     let result = engine.validate_workflow_def(&body);
     Ok(HttpResponse::Ok().json(result))
 }

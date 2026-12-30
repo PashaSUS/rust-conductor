@@ -19,8 +19,27 @@ impl WorkflowEngine {
         req: &StartWorkflowRequest,
         workflow_id: String,
     ) -> Result<String, EngineError> {
-        let wanted = (req.version > 0).then_some(req.version);
-        let mut def = self.get_workflow_def(&req.name, wanted).await?;
+        let mut def = match &req.workflow_def {
+            Some(def) => def.clone(),
+            None => {
+                let wanted = (req.version > 0).then_some(req.version);
+                self.get_workflow_def(&req.name, wanted)
+                    .await
+                    .map_err(|e| match e {
+                        EngineError::NotFound(_) => EngineError::NotFound(format!(
+                            "No such workflow defined. name={}, version={}",
+                            req.name,
+                            wanted.map_or("null".into(), |v| v.to_string())
+                        )),
+                        e => e,
+                    })?
+            }
+        };
+        let name = if req.name.is_empty() {
+            &def.name.clone()
+        } else {
+            &req.name
+        };
         let version = def.version;
 
         // 108. Resolve workflow inheritance before scheduling
@@ -34,24 +53,35 @@ impl WorkflowEngine {
         // This is skipped entirely when `input_parameter_definitions` is empty, so
         // definitions using only the legacy Netflix `inputParameters: [names]`
         // behave exactly as before.
-        let effective_input =
-            apply_input_parameter_definitions(&def.input_parameter_definitions, &req.input)?;
+        let uploaded = self
+            .named_payload(req.external_input_payload_storage_path.as_deref())
+            .await?;
+        let effective_input = apply_input_parameter_definitions(
+            &def.input_parameter_definitions,
+            uploaded.as_ref().unwrap_or(&req.input),
+        )?;
 
         let now = Utc::now();
         let db = self.shards.shard_for(&workflow_id);
 
         let tags_json = serde_json::to_value(&req.tags).unwrap_or(Value::Array(vec![]));
-        let sla_deadline = def
-            .sla_deadline_seconds
-            .map(|secs| now + chrono::Duration::seconds(secs));
+        let timeout = matches!(def.timeout_policy, TimeoutPolicy::TimeOutWf)
+            .then_some(def.timeout_seconds)
+            .filter(|secs| *secs > 0);
+        let sla_deadline = [def.sla_deadline_seconds, timeout]
+            .into_iter()
+            .flatten()
+            .min()
+            .and_then(chrono::Duration::try_seconds)
+            .and_then(|wait| now.checked_add_signed(wait));
 
         let inserted = sqlx::query(
-            "INSERT INTO workflow (workflow_id, workflow_name, workflow_version, status, input, correlation_id, start_time, update_time, priority, workflow_def, tags, sla_deadline, parent_workflow_id, parent_workflow_task_id, task_to_domain)
-             VALUES ($1, $2, $3, 'RUNNING', $4, $5, $6, $6, $7, $8, $9, $10, $11, $12, $13)
+            "INSERT INTO workflow (workflow_id, workflow_name, workflow_version, status, input, correlation_id, start_time, update_time, priority, workflow_def, tags, sla_deadline, parent_workflow_id, parent_workflow_task_id, task_to_domain, variables, created_by)
+             VALUES ($1, $2, $3, 'RUNNING', $4, $5, $6, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
              ON CONFLICT (workflow_id) DO NOTHING",
         )
         .bind(&workflow_id)
-        .bind(&req.name)
+        .bind(name)
         .bind(version)
         .bind(&effective_input)
         .bind(&req.correlation_id)
@@ -63,6 +93,8 @@ impl WorkflowEngine {
         .bind(&req.parent_workflow_id)
         .bind(&req.parent_workflow_task_id)
         .bind(serde_json::to_value(&req.task_to_domain).unwrap_or_else(|_| Value::Object(Default::default())))
+        .bind(serde_json::json!(def.variables))
+        .bind(&req.created_by)
         .execute(db)
         .await
         .map_err(|e| {
@@ -91,7 +123,8 @@ impl WorkflowEngine {
         }
 
         // System tasks may already be done, and no worker will report them.
-        if def.tasks.first().is_some_and(may_finish_at_once)
+        let ended_early = self.take_ended_early(&workflow_id);
+        if (ended_early || def.tasks.first().is_some_and(may_finish_at_once))
             && let Err(e) = Box::pin(self.advance_workflow(&workflow_id)).await
         {
             tracing::error!(workflow_id = %workflow_id, error = %e, "Failed to advance a new workflow, leaving it to the sweeper");
@@ -99,6 +132,34 @@ impl WorkflowEngine {
 
         tracing::info!(workflow_id = %workflow_id, name = %req.name, "Workflow started");
         Ok(workflow_id)
+    }
+
+    /// Whether the workflow only runs to test its definition.
+    async fn is_test(&self, workflow_id: &str) -> Result<bool, EngineError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM workflow WHERE workflow_id = $1 AND task_to_domain->>'*' = $2)",
+        )
+        .bind(workflow_id)
+        .bind(super::TEST_DOMAIN)
+        .fetch_one(self.shards.shard_for(workflow_id))
+        .await
+        .map_err(|e| EngineError::Database(e.to_string()))
+    }
+
+    /// Note that a task of this workflow already ended, so that whoever
+    /// scheduled it advances the workflow.
+    pub(crate) fn note_ended_early(&self, workflow_id: &str) {
+        self.ended_early
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(workflow_id.to_string());
+    }
+
+    pub(crate) fn take_ended_early(&self, workflow_id: &str) -> bool {
+        self.ended_early
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(workflow_id)
     }
 
     pub(crate) async fn schedule_tasks(
@@ -114,6 +175,17 @@ impl WorkflowEngine {
 
         let task_def = &tasks[0];
         let task_type = task_def.task_type.as_str();
+
+        // A dynamic task can turn out to be of any type.
+        if super::workflow_test::acts_outside(task_type) && self.is_test(workflow_id).await? {
+            let stub = WorkflowTask {
+                task_type: "SIMPLE".into(),
+                ..task_def.clone()
+            };
+            return self
+                .create_and_queue_worker_task(workflow_id, &stub, input, start_seq)
+                .await;
+        }
 
         match task_type {
             "FORK_JOIN" | "FORK" => {
@@ -183,8 +255,28 @@ impl WorkflowEngine {
                 self.handle_map_task(workflow_id, task_def, input, start_seq)
                     .await?;
             }
+            "HUMAN" => {
+                self.handle_human_task(workflow_id, task_def, input, start_seq)
+                    .await?;
+            }
+            "NOOP" => {
+                self.handle_noop_task(workflow_id, task_def, input, start_seq)
+                    .await?;
+            }
+            "START_WORKFLOW" => {
+                self.handle_start_workflow_task(workflow_id, task_def, input, start_seq)
+                    .await?;
+            }
+            "JSON_JQ_TRANSFORM" => {
+                self.handle_jq_task(workflow_id, task_def, input, start_seq)
+                    .await?;
+            }
             "WAIT_FOR_SIGNAL" => {
                 self.handle_wait_for_signal_task(workflow_id, task_def, input, start_seq)
+                    .await?;
+            }
+            _ if super::agent::task::is_agent_task(task_type) => {
+                self.handle_agent_task(workflow_id, task_def, input, start_seq)
                     .await?;
             }
             _ => {
@@ -215,7 +307,8 @@ pub(crate) fn may_finish_at_once(task: &WorkflowTask) -> bool {
             .any(|branch| branch.first().is_none_or(may_finish_at_once)),
         "DO_WHILE" => task.loop_over.first().is_none_or(may_finish_at_once),
         "JOIN" | "DECISION" | "SWITCH" | "TERMINATE" | "SET_VARIABLE" | "HTTP" | "EVENT"
-        | "LAMBDA" | "INLINE" | "MAP" | "DYNAMIC_FORK_JOIN" | "FORK_JOIN_DYNAMIC" => true,
+        | "LAMBDA" | "INLINE" | "DYNAMIC" | "NOOP" | "START_WORKFLOW" | "JSON_JQ_TRANSFORM"
+        | "MAP" | "DYNAMIC_FORK_JOIN" | "FORK_JOIN_DYNAMIC" => true,
         // Workers, signals and child workflows advance the workflow themselves.
         _ => false,
     }

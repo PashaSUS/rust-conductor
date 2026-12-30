@@ -309,6 +309,7 @@ pub fn task_def_from_official(p: &opb::OfTaskDefPb) -> models::TaskDef {
         enforce_schema: false,
         retry_on_errors: vec![],
         env_vars: None,
+        runtime_metadata: vec![],
     }
 }
 
@@ -469,21 +470,9 @@ pub fn workflow_summary_to_official(s: &models::WorkflowSummary) -> opb::OfWorkf
         workflow_type: s.workflow_type.clone(),
         version: s.version,
         status: s.status.to_string(),
-        start_time: s
-            .start_time
-            .as_ref()
-            .and_then(|t| t.parse::<i64>().ok())
-            .unwrap_or(0),
-        update_time: s
-            .update_time
-            .as_ref()
-            .and_then(|t| t.parse::<i64>().ok())
-            .unwrap_or(0),
-        end_time: s
-            .end_time
-            .as_ref()
-            .and_then(|t| t.parse::<i64>().ok())
-            .unwrap_or(0),
+        start_time: models::summary_millis(&s.start_time),
+        update_time: models::summary_millis(&s.update_time),
+        end_time: models::summary_millis(&s.end_time),
         correlation_id: s.correlation_id.clone().unwrap_or_default(),
         reason_for_incompletion: s.reason_for_incompletion.clone().unwrap_or_default(),
         priority: s.priority,
@@ -505,26 +494,10 @@ pub fn task_summary_to_official(s: &models::TaskSummary) -> opb::OfTaskSummaryPb
             .as_ref()
             .map(|st| st.to_string())
             .unwrap_or_default(),
-        scheduled_time: s
-            .scheduled_time
-            .as_ref()
-            .and_then(|t| t.parse::<i64>().ok())
-            .unwrap_or(0),
-        start_time: s
-            .start_time
-            .as_ref()
-            .and_then(|t| t.parse::<i64>().ok())
-            .unwrap_or(0),
-        end_time: s
-            .end_time
-            .as_ref()
-            .and_then(|t| t.parse::<i64>().ok())
-            .unwrap_or(0),
-        update_time: s
-            .update_time
-            .as_ref()
-            .and_then(|t| t.parse::<i64>().ok())
-            .unwrap_or(0),
+        scheduled_time: models::summary_millis(&s.scheduled_time),
+        start_time: models::summary_millis(&s.start_time),
+        end_time: models::summary_millis(&s.end_time),
+        update_time: models::summary_millis(&s.update_time),
     }
 }
 

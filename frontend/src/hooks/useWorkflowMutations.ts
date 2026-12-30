@@ -9,7 +9,7 @@ import { useThemeText } from "@/components/ThemeContext";
  *
  * @param invalidateKeys — additional query keys to invalidate on success
  */
-export function useWorkflowMutations(invalidateKeys: string[][] = [], onNewWorkflow?: (newId: string) => void) {
+export function useWorkflowMutations(invalidateKeys: string[][] = []) {
   const queryClient = useQueryClient();
   const t = useThemeText();
 
@@ -36,12 +36,12 @@ export function useWorkflowMutations(invalidateKeys: string[][] = [], onNewWorkf
 
   const restartMut = useMutation({
     mutationFn: (id: string) => workflowApi.restart(id),
-    onSuccess: (newId) => { toast.success(t.toastWorkflowRestarted); invalidate(); if (newId && onNewWorkflow) onNewWorkflow(newId); },
+    onSuccess: () => { toast.success(t.toastWorkflowRestarted); invalidate(); },
   });
 
   const retryMut = useMutation({
     mutationFn: (id: string) => workflowApi.retry(id),
-    onSuccess: (newId) => { toast.success(t.toastWorkflowRetried); invalidate(); if (newId && onNewWorkflow) onNewWorkflow(newId); },
+    onSuccess: () => { toast.success(t.toastWorkflowRetried); invalidate(); },
   });
 
   return { pauseMut, resumeMut, terminateMut, restartMut, retryMut };

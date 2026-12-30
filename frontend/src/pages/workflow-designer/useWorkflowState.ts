@@ -167,7 +167,8 @@ export function useWorkflowState() {
     if (!workflowName.trim()) errors.push("Workflow name is required");
     if (tasks.length === 0) errors.push("Add at least one task");
     const refs = orderedTasks.flatMap((t) => [t, ...nestedTasks(t)]).map((t) => t.taskReferenceName);
-    const dupes = refs.filter((r, i) => refs.indexOf(r) !== i);
+    const seen = new Set<string>();
+    const dupes = refs.filter((r) => seen.size === seen.add(r).size);
     if (dupes.length > 0) errors.push(`Duplicate refs: ${[...new Set(dupes)].join(", ")}`);
     for (const t of tasks) { if (!t.taskReferenceName.trim()) errors.push(`Task "${t.name || t.id}" needs a reference name`); }
     return errors;

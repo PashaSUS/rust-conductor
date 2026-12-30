@@ -3,6 +3,7 @@ use tonic::{Request, Response, Status};
 
 use super::pb;
 use crate::engine::WorkflowEngine;
+use crate::engine::search::{TaskSearch, WorkflowSearch};
 use crate::grpc::metadata::engine_err_to_status;
 use crate::grpc::proto_conv;
 
@@ -173,8 +174,9 @@ impl pb::workflow_service_server::WorkflowService for OfficialWorkflowServiceImp
         &self,
         request: Request<pb::OfRestartWorkflowRequest>,
     ) -> Result<Response<pb::OfRestartWorkflowResponse>, Status> {
+        let req = request.into_inner();
         self.engine
-            .restart_workflow(&request.into_inner().workflow_id)
+            .restart_workflow(&req.workflow_id, req.use_latest_definitions)
             .await
             .map_err(engine_err_to_status)?;
         Ok(Response::new(pb::OfRestartWorkflowResponse {}))
@@ -184,8 +186,9 @@ impl pb::workflow_service_server::WorkflowService for OfficialWorkflowServiceImp
         &self,
         request: Request<pb::OfRetryWorkflowRequest>,
     ) -> Result<Response<pb::OfRetryWorkflowResponse>, Status> {
+        let req = request.into_inner();
         self.engine
-            .retry_workflow(&request.into_inner().workflow_id)
+            .retry_workflow(&req.workflow_id, req.resume_subworkflow_tasks)
             .await
             .map_err(engine_err_to_status)?;
         Ok(Response::new(pb::OfRetryWorkflowResponse {}))
@@ -196,7 +199,7 @@ impl pb::workflow_service_server::WorkflowService for OfficialWorkflowServiceImp
         request: Request<pb::OfResetCallbacksRequest>,
     ) -> Result<Response<pb::OfResetCallbacksResponse>, Status> {
         self.engine
-            .decide_workflow(&request.into_inner().workflow_id)
+            .reset_callbacks(&request.into_inner().workflow_id)
             .await
             .map_err(engine_err_to_status)?;
         Ok(Response::new(pb::OfResetCallbacksResponse {}))
@@ -221,15 +224,14 @@ impl pb::workflow_service_server::WorkflowService for OfficialWorkflowServiceImp
         let req = request.into_inner();
         let result = self
             .engine
-            .search_workflows(
-                None,
-                None,
-                opt(&req.free_text),
-                opt(&req.query),
-                req.start,
-                req.size,
-                None,
-            )
+            .search_workflows(WorkflowSearch {
+                free_text: opt(&req.free_text),
+                query: opt(&req.query),
+                start: req.start,
+                size: req.size,
+                sort: opt(&req.sort),
+                ..Default::default()
+            })
             .await
             .map_err(engine_err_to_status)?;
         Ok(Response::new(pb::OfSearchWorkflowsResponse {
@@ -256,15 +258,14 @@ impl pb::workflow_service_server::WorkflowService for OfficialWorkflowServiceImp
         let req = request.into_inner();
         let result = self
             .engine
-            .search_tasks(
-                None,
-                None,
-                None,
-                opt(&req.free_text),
-                opt(&req.query),
-                req.start,
-                req.size,
-            )
+            .search_tasks(TaskSearch {
+                free_text: opt(&req.free_text),
+                query: opt(&req.query),
+                start: req.start,
+                size: req.size,
+                sort: opt(&req.sort),
+                ..Default::default()
+            })
             .await
             .map_err(engine_err_to_status)?;
         Ok(Response::new(pb::OfSearchByTasksResponse {

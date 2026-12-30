@@ -1,0 +1,1 @@
+(function() {  var allowed = @@allowed@@;  var last = String($.last_agent);  var candidates = allowed[last];  if (!candidates) candidates = Array.from(Array(@@count@@).keys());  var pick = candidates[Math.floor(Math.random() * candidates.length)];  return String(pick);})()

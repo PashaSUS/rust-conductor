@@ -1,0 +1,1 @@
+(function() {var parent = $.parent || {};var child = $.child || {};var merged = {};for (var k in parent) { var v = parent.get ? parent.get(k) : parent[k]; if (v != null) merged[k] = '' + v; }for (var k in child) { var v = child.get ? child.get(k) : child[k]; if (v != null) merged[k] = '' + v; }return merged;})()

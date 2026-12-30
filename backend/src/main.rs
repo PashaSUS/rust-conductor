@@ -5,6 +5,8 @@
     clippy::extend_with_drain,
     dead_code
 )]
+// The futures of the engine are nested deeply.
+#![recursion_limit = "256"]
 
 mod api;
 mod config;
@@ -16,6 +18,7 @@ mod models;
 mod seq;
 mod store;
 mod swagger;
+mod swagger_compat;
 
 use actix_cors::Cors;
 use actix_web::{App, HttpServer, middleware, web};
@@ -222,7 +225,14 @@ async fn main() -> std::io::Result<()> {
                 .max_age(3600)
         };
 
-        let json_cfg = web::JsonConfig::default().limit(10 * 1024 * 1024); // 10MB payload limit
+        let json_cfg = web::JsonConfig::default()
+            .limit(10 * 1024 * 1024) // 10MB payload limit
+            .error_handler(|e, _| {
+                let status = actix_web::ResponseError::status_code(&e);
+                let body = engine::error_body(status, &format!("JSON parse error: {e}"));
+                let response = actix_web::HttpResponse::build(status).json(body);
+                actix_web::error::InternalError::from_response(e, response).into()
+            });
 
         let rate_limiter = api::rate_limit::RateLimiter::new(
             rate_limit_redis.clone(),

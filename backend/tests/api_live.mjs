@@ -174,6 +174,103 @@ const checks = {
     await ok("PUT", `/api/workflow/decide/${id}`);
     assert.match((await ok("POST", `/api/tasks/queue/requeue/${n("misc_t")}`)).type, /text\/plain/);
   },
+  "restart, retry and rerun keep the workflow's id": async () => {
+    await register("again");
+    const id = await start("again");
+    const update = (ref, status) => eventually(() => ok("POST", `/api/tasks/${id}/${ref}/${status}`, {}).then((r) => assert.ok(r.text)));
+    const tasks = async () => (await get(`/api/workflow/${id}`)).tasks.map((t) => [t.referenceTaskName, t.status, t.retryCount, t.seq]);
+    const state = (status) => eventually(async () => {
+      const w = await get(`/api/workflow/${id}`);
+      assert.equal(w.status, status);
+      return w;
+    });
+    await update("t", "COMPLETED");
+    await update("u", "FAILED");
+    const failed = await state("FAILED");
+    assert.equal(failed.reasonForIncompletion, `Task ${failed.tasks[1].taskId} failed with status: FAILED and reason: 'null'`);
+    assert.deepEqual(failed.failedReferenceTaskNames, ["u"]);
+    assert.equal((await ok("POST", `/api/workflow/${id}/retry`)).status, 204);
+    assert.deepEqual(await tasks(), [["t", "COMPLETED", 0, 1], ["u", "FAILED", 0, 2], ["u", "SCHEDULED", 1, 3]]);
+    await update("u", "COMPLETED");
+    const { tasks: [first] } = await state("COMPLETED");
+    const rerun = await ok("POST", `/api/workflow/${id}/rerun`, { reRunFromTaskId: first.taskId, taskInput: { again: 1 } });
+    assert.equal(rerun.text, id);
+    assert.deepEqual(await tasks(), [["t", "SCHEDULED", 0, 1]]);
+    await ok("DELETE", `/api/workflow/${id}`);
+    assert.equal((await ok("POST", `/api/workflow/${id}/restart`)).status, 204);
+    assert.deepEqual((await state("RUNNING")).tasks.map((t) => [t.referenceTaskName, t.status]), [["t", "SCHEDULED"]]);
+  },
+  "a failed child is explained and retried through its parent": async () => {
+    await register("kid");
+    const parent = def("parent", 1, { tasks: [{ name: "s", taskReferenceName: "s", type: "SUB_WORKFLOW", subWorkflowParam: { name: n("kid") } }] });
+    await ok("POST", "/api/metadata/workflow", parent);
+    const id = await start("parent");
+    const child = await eventually(async () => {
+      const [task] = (await get(`/api/workflow/${id}`)).tasks;
+      assert.ok(task.subWorkflowId);
+      assert.equal(task.inputData.subWorkflowVersion, 1);
+      return task.subWorkflowId;
+    });
+    await eventually(() => ok("POST", `/api/tasks/${child}/t/FAILED`, {}).then((r) => assert.ok(r.text)));
+    await eventually(async () => {
+      const w = await get(`/api/workflow/${id}`);
+      assert.equal(w.status, "FAILED");
+      assert.match(w.reasonForIncompletion, new RegExp(`Sub workflow ${n("kid")}\\.1/${child} failure reason: Task`));
+      assert.equal(w.output.subWorkflowId, child);
+    });
+    await ok("POST", `/api/workflow/${id}/retry?resumeSubworkflowTasks=true`);
+    await eventually(async () => {
+      assert.equal((await get(`/api/workflow/${id}`)).status, "RUNNING");
+      assert.equal((await get(`/api/workflow/${child}`)).status, "RUNNING");
+    });
+  },
+  "wrong definitions and requests are refused with the reasons": async () => {
+    const refused = async (path, body) => {
+      const r = await call("POST", path, body);
+      assert.equal(r.status, 400, r.text);
+      return r.json.validationErrors.map((e) => `${e.path}: ${e.message}`).sort();
+    };
+    const tasks = [{ name: "h", taskReferenceName: "h", type: "HTTP" }, { name: "s", taskReferenceName: "s", type: "SIMPLE", inputParameters: { a: "${zz.output.x}" } }];
+    assert.deepEqual(await refused("/api/metadata/workflow", def("bad", 1, { tasks })), [
+      "registerWorkflowDef.arg0.tasks[0]: inputParameters.http_request or inputParameters.uri field is required for taskType: HTTP taskName: h",
+      "registerWorkflowDef.arg0: taskReferenceName: zz for given task: s input value: a of input parameter: ${zz.output.x} is not defined in workflow definition.",
+    ]);
+    assert.deepEqual(await refused("/api/metadata/taskdefs", [{ name: "x", retryCount: -1, ownerEmail: "test@example.com" }]), ["registerTaskDef.arg0[0].retryCount: TaskDef retryCount: -1 must be >= 0"]);
+    assert.deepEqual(await refused("/api/workflow", {}), ["startWorkflow.arg0.name: Workflow name cannot be null or empty"]);
+    const missing = await call("GET", `/api/metadata/workflow/${n("none")}`);
+    assert.deepEqual([missing.status, missing.json.message], [404, `No such workflow found by name: ${n("none")}, version: null`]);
+  },
+  "a dynamic fork may have no branches": async () => {
+    const tasks = [
+      { name: "f", taskReferenceName: "f", type: "FORK_JOIN_DYNAMIC", dynamicForkTasksParam: "list", dynamicForkTasksInputParamName: "inputs", inputParameters: { list: "${workflow.input.list}", inputs: {} } },
+      { name: "j", taskReferenceName: "j", type: "JOIN" },
+    ];
+    await ok("POST", "/api/metadata/workflow", def("nofork", 1, { tasks }));
+    const [none, wrong] = [await start("nofork", { input: { list: [] } }), await start("nofork", { input: { list: 5 } })];
+    await eventually(async () => {
+      assert.equal((await get(`/api/workflow/${none}`)).status, "COMPLETED");
+      const w = await get(`/api/workflow/${wrong}`);
+      assert.deepEqual([w.status, w.reasonForIncompletion], ["FAILED", "Input 'list' is invalid. Cannot deserialize a list of Workflow Tasks from '5'"]);
+    });
+  },
+  "a workflow can be executed and waited for": async () => {
+    const task = { name: "i", taskReferenceName: "i", type: "INLINE", inputParameters: { evaluatorType: "javascript", expression: "$.a + 1", a: "${workflow.input.a}" } };
+    await ok("POST", "/api/metadata/workflow", def("exec", 1, { tasks: [task] }));
+    const done = (await ok("POST", `/api/workflow/execute/${n("exec")}/1?requestId=r1&waitForSeconds=5`, { name: n("exec"), version: 1, input: { a: 2 } })).json;
+    assert.deepEqual([done.status, done.output.result, done.requestId], ["COMPLETED", 3, "r1"]);
+  },
+  "schemas and schedules are stored": async () => {
+    await ok("POST", "/api/schema", { name: n("schema"), version: 1, type: "JSON", data: { type: "object" } });
+    assert.equal((await get(`/api/schema/${n("schema")}/1`)).type, "JSON");
+    await ok("DELETE", `/api/schema/${n("schema")}/1`);
+    assert.equal((await call("GET", `/api/schema/${n("schema")}/1`)).status, 404);
+    await register("timer");
+    await ok("POST", "/api/scheduler/schedules", { name: n("timer"), cronExpression: "0 0 3 * * ?", zoneId: "UTC", startWorkflowRequest: { name: n("timer"), version: 1 } });
+    assert.equal((await get(`/api/scheduler/schedules/${n("timer")}`)).cronExpression, "0 0 3 * * ?");
+    const next = await get(`/api/scheduler/nextFewSchedules?cronExpression=${encodeURIComponent("0 0 3 * * ?")}&limit=2`);
+    assert.deepEqual([next.length, next[1] - next[0]], [2, 86400000]);
+    await ok("DELETE", `/api/scheduler/schedules/${n("timer")}`);
+  },
 };
 
 const results = await Promise.allSettled(Object.values(checks).map((fn) => fn()));

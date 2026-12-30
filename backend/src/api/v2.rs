@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 use crate::engine::WorkflowEngine;
+use crate::engine::search::WorkflowSearch;
 
 // ── API Versioning (#165) ───────────────────────────────────────────────────
 
@@ -84,17 +85,15 @@ async fn search_workflows_v2(
     query: web::Query<V2SearchQuery>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
     let result = engine
-        .search_workflows_with_cursor(
-            query.status.as_deref(),
-            query.workflow_type.as_deref(),
-            query.free_text.as_deref(),
-            None,
-            query.start.unwrap_or(0),
-            query.size.unwrap_or(100),
-            None,
-            query.cursor.as_deref(),
-            false,
-        )
+        .search_workflows(WorkflowSearch {
+            status: query.status.as_deref(),
+            name: query.workflow_type.as_deref(),
+            free_text: query.free_text.as_deref(),
+            start: query.start.unwrap_or(0),
+            size: query.size.unwrap_or(100),
+            cursor: query.cursor.as_deref(),
+            ..Default::default()
+        })
         .await?;
     let mut env = ApiEnvelope::v2(&result);
     env.cursor = result.next_cursor.clone();
@@ -298,7 +297,10 @@ async fn execute_batch_operation(
     let result: Result<Value, String> = match (method.as_str(), path) {
         ("GET", p) if p.starts_with("workflow/search") => {
             match engine
-                .search_workflows_with_cursor(None, None, None, None, 0, 100, None, None, false)
+                .search_workflows(WorkflowSearch {
+                    size: 100,
+                    ..Default::default()
+                })
                 .await
             {
                 Ok(r) => Ok(serde_json::to_value(r).unwrap_or(Value::Null)),

@@ -1,0 +1,1 @@
+(function(){ var sp = $.staticPlan; if (sp == null) return 'run'; if (typeof sp === 'object') {  var hasSteps = false;  try { hasSteps = sp.steps != null || (sp.get && sp.get('steps') != null); } catch(e) {}  return hasSteps ? 'skip' : 'run';} if (typeof sp === 'string' && sp.length > 2 && sp.indexOf('"steps"') >= 0) return 'skip'; return 'run'; })();

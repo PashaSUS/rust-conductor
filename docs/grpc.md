@@ -70,9 +70,9 @@ Control workflow **execution lifecycle**.
 | `DeleteWorkflow`       | `DELETE /api/workflow/{workflowId}/remove`          | Permanently delete workflow            |
 | `PauseWorkflow`        | `PUT /api/workflow/{workflowId}/pause`              | Pause a running workflow               |
 | `ResumeWorkflow`       | `PUT /api/workflow/{workflowId}/resume`             | Resume a paused workflow               |
-| `RestartWorkflow`      | `POST /api/workflow/{workflowId}/restart`           | Restart from the beginning             |
-| `RetryWorkflow`        | `POST /api/workflow/{workflowId}/retry`             | Retry a failed workflow                |
-| `RerunWorkflow`        | `POST /api/workflow/{workflowId}/rerun`             | Rerun from a specific task             |
+| `RestartWorkflow`      | `POST /api/workflow/{workflowId}/restart`           | Restart from the beginning, same id    |
+| `RetryWorkflow`        | `POST /api/workflow/{workflowId}/retry`             | Continue from the failed tasks, same id |
+| `RerunWorkflow`        | `POST /api/workflow/{workflowId}/rerun`             | Rerun from a specific task, same id    |
 | `DecideWorkflow`       | `PUT /api/workflow/{workflowId}/decide`             | Trigger decision evaluation            |
 | `SkipTask`             | `PUT /api/workflow/{workflowId}/skiptask/{ref}`     | Skip a task in the workflow            |
 | `GetWorkflowStats`     | `GET /api/workflow/stats`                           | Get workflow status counts             |

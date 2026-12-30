@@ -8,7 +8,7 @@ use super::WorkflowEngine;
 use super::error::EngineError;
 use super::expression::{
     add_loop_aliases, evaluate_condition_tree, evaluate_loop_condition, is_simple_loop_condition,
-    loop_body, loop_iteration, resolve_value, strip_iteration,
+    loop_body, loop_iteration, needed_context, resolve, strip_iteration,
 };
 use super::script;
 use crate::models::*;
@@ -16,18 +16,21 @@ use crate::models::*;
 /// Stops a loop whose condition never becomes false.
 const MAX_LOOP_ITERATIONS: usize = 10_000;
 
+/// Stands for the id of the task whose input has it.
+const TASK_ID: &str = "${CPEWF_TASK_ID}";
+
 impl WorkflowEngine {
     /// Create a task record in the DB. Returns `(task_id, is_new)`.
     /// `is_new` is `true` when the row was freshly inserted, `false` when a
     /// non-terminal task with the same (workflow_id, reference_task_name) already
-    /// existed. The unique partial index `idx_task_unique_ref` is the ultimate
+    /// existed. The unique partial index `idx_task_unique_attempt` is the ultimate
     /// guard; the SELECT-first path is just an optimistic fast check.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn insert_task_record(
         &self,
         workflow_id: &str,
         task_def: &WorkflowTask,
-        input: &Value,
+        task_input: &Value,
         seq: i32,
         status: &str,
         output: &Value,
@@ -37,7 +40,7 @@ impl WorkflowEngine {
 
         // Fast-path dedup: check if a non-terminal task already exists
         let existing: Option<String> = sqlx::query_scalar(
-            "SELECT task_id FROM task WHERE workflow_instance_id = $1 AND reference_task_name = $2 AND status NOT IN ('FAILED', 'TIMED_OUT', 'CANCELED') LIMIT 1",
+            "SELECT task_id FROM task WHERE workflow_instance_id = $1 AND reference_task_name = $2 AND status NOT IN ('FAILED', 'FAILED_WITH_TERMINAL_ERROR', 'TIMED_OUT', 'CANCELED') LIMIT 1",
         )
         .bind(workflow_id)
         .bind(&task_def.task_reference_name)
@@ -59,21 +62,8 @@ impl WorkflowEngine {
 
         let task_id = Uuid::new_v4().to_string();
         let now = Utc::now();
-
-        let task_input = if task_def.input_parameters.is_empty() {
-            input.clone()
-        } else {
-            let raw = serde_json::to_value(&task_def.input_parameters)
-                .unwrap_or_else(|_| Value::Object(Default::default()));
-            let raw_str = raw.to_string();
-            if raw_str.contains("${") {
-                let task_outputs = self.task_outputs(workflow_id).await?;
-                resolve_value(&raw, input, &task_outputs, workflow_id)
-            } else {
-                raw
-            }
-        };
-
+        let mut task_input = task_input.clone();
+        with_task_id(&mut task_input, &task_id);
         let is_terminal = matches!(status, "COMPLETED" | "SKIPPED" | "COMPLETED_WITH_ERRORS");
         let is_scheduled = status == "SCHEDULED";
 
@@ -110,7 +100,7 @@ impl WorkflowEngine {
             }
             Err(e) => {
                 let err_str = e.to_string();
-                if err_str.contains("idx_task_unique_ref")
+                if err_str.contains("idx_task_unique_attempt")
                     || err_str.contains("duplicate key")
                     || err_str.contains("unique constraint")
                 {
@@ -120,7 +110,7 @@ impl WorkflowEngine {
                         "Task insert race condition detected, resolving duplicate"
                     );
                     let id: String = sqlx::query_scalar(
-                        "SELECT task_id FROM task WHERE workflow_instance_id = $1 AND reference_task_name = $2 AND status NOT IN ('FAILED', 'TIMED_OUT', 'CANCELED') LIMIT 1",
+                        "SELECT task_id FROM task WHERE workflow_instance_id = $1 AND reference_task_name = $2 AND status NOT IN ('FAILED', 'FAILED_WITH_TERMINAL_ERROR', 'TIMED_OUT', 'CANCELED') LIMIT 1",
                     )
                     .bind(workflow_id)
                     .bind(&task_def.task_reference_name)
@@ -160,15 +150,23 @@ impl WorkflowEngine {
         input: &Value,
         seq: i32,
     ) -> Result<(), EngineError> {
-        let fork_output = serde_json::json!({ "forkedBranches": task_def.fork_tasks.len() });
+        let task_input = self
+            .resolve_task_input(workflow_id, task_def, input)
+            .await?;
+        let record = WorkflowTask {
+            name: task_def.name.clone(),
+            task_reference_name: task_def.task_reference_name.clone(),
+            task_type: "FORK".into(),
+            ..Default::default()
+        };
         let (_task_id, is_new) = self
             .insert_task_record(
                 workflow_id,
-                task_def,
-                input,
+                &record,
+                &task_input,
                 seq,
                 "COMPLETED",
-                &fork_output,
+                &Value::Object(Default::default()),
                 None,
             )
             .await?;
@@ -212,11 +210,15 @@ impl WorkflowEngine {
         input: &Value,
         seq: i32,
     ) -> Result<(), EngineError> {
+        let mut task_input = self
+            .resolve_task_input(workflow_id, task_def, input)
+            .await?;
+        task_input["joinOn"] = serde_json::json!(task_def.join_on);
         let (task_id, _is_new) = self
             .insert_task_record(
                 workflow_id,
                 task_def,
-                input,
+                &task_input,
                 seq,
                 "IN_PROGRESS",
                 &Value::Object(Default::default()),
@@ -233,7 +235,8 @@ impl WorkflowEngine {
         }
 
         if self.check_join_prerequisites(workflow_id, task_def).await? {
-            self.complete_task_by_id(workflow_id, &task_id).await?;
+            self.complete_join(workflow_id, &task_id, &task_def.join_on)
+                .await?;
             tracing::info!(workflow_id = %workflow_id, "JOIN auto-completed — all branches done");
         }
         Ok(())
@@ -270,23 +273,6 @@ impl WorkflowEngine {
         Ok(true)
     }
 
-    /// Record a task whose input is already resolved. [`Self::insert_task_record`]
-    /// would resolve the definition's `inputParameters` a second time.
-    async fn insert_resolved_task(
-        &self,
-        workflow_id: &str,
-        task_def: &WorkflowTask,
-        task_input: &Value,
-        seq: i32,
-        status: &str,
-        output: &Value,
-    ) -> Result<(String, bool), EngineError> {
-        let mut def = task_def.clone();
-        def.input_parameters.clear();
-        self.insert_task_record(workflow_id, &def, task_input, seq, status, output, None)
-            .await
-    }
-
     /// Record a system task that could not be evaluated, so that the workflow
     /// fails, or continues past it when it is optional.
     async fn insert_failed_task(
@@ -299,10 +285,31 @@ impl WorkflowEngine {
     ) -> Result<(), EngineError> {
         let output = serde_json::json!({ "error": reason });
         let (task_id, is_new) = self
-            .insert_resolved_task(workflow_id, task_def, task_input, seq, "FAILED", &output)
+            .insert_task_record(
+                workflow_id,
+                task_def,
+                task_input,
+                seq,
+                if task_def.task_type == "JSON_JQ_TRANSFORM" {
+                    "FAILED"
+                } else {
+                    "FAILED_WITH_TERMINAL_ERROR"
+                },
+                &output,
+                None,
+            )
             .await?;
         if is_new {
-            self.fail_task(workflow_id, &task_id, reason).await?;
+            tracing::error!(workflow_id = %workflow_id, task_id = %task_id, reason = %reason, "System task failed");
+            self.note_ended_early(workflow_id);
+            sqlx::query(
+                "UPDATE task SET reason_for_incompletion = $2, end_time = NOW() WHERE task_id = $1",
+            )
+            .bind(&task_id)
+            .bind(reason)
+            .execute(self.shards.shard_for(workflow_id))
+            .await
+            .map_err(|e| EngineError::Database(e.to_string()))?;
         }
         Ok(())
     }
@@ -317,7 +324,7 @@ impl WorkflowEngine {
         input: &Value,
         seq: i32,
     ) -> Result<(), EngineError> {
-        let task_input = self
+        let mut task_input = self
             .resolve_task_input(workflow_id, task_def, input)
             .await?;
         let case_value = match self.evaluate_case_value(task_def, &task_input, input).await {
@@ -328,32 +335,39 @@ impl WorkflowEngine {
                     .await;
             }
         };
-        // `selectedBranch` is what this engine reads; the others are Conductor's.
-        let output = serde_json::json!({
-            "selectedBranch": &case_value,
-            "selectedCase": &case_value,
-            "evaluationResult": [&case_value],
-        });
+        let output = if task_def.task_type == "DECISION" {
+            task_input = Value::Object(Default::default());
+            serde_json::json!({ "caseOutput": [&case_value] })
+        } else {
+            serde_json::json!({
+                "selectedCase": &case_value,
+                "evaluationResult": [&case_value],
+            })
+        };
+        let branch = task_def
+            .decision_cases
+            .get(&case_value)
+            .unwrap_or(&task_def.default_case);
+        task_input["case"] = Value::String(case_value.clone());
+        if !branch.is_empty() {
+            task_input["hasChildren"] = "true".into();
+        }
 
         let (_task_id, is_new) = self
-            .insert_resolved_task(
+            .insert_task_record(
                 workflow_id,
                 task_def,
                 &task_input,
                 seq,
                 "COMPLETED",
                 &output,
+                None,
             )
             .await?;
 
         if !is_new {
             return Ok(());
         }
-
-        let branch = task_def
-            .decision_cases
-            .get(&case_value)
-            .unwrap_or(&task_def.default_case);
 
         if !branch.is_empty() {
             Box::pin(self.schedule_tasks(workflow_id, branch, input, seq + 1)).await?;
@@ -440,7 +454,7 @@ impl WorkflowEngine {
             )));
         }
 
-        let params = task_def.sub_workflow_param.as_ref().ok_or_else(|| {
+        let mut params = task_def.sub_workflow_param.clone().ok_or_else(|| {
             tracing::error!(
                 workflow_id = %workflow_id,
                 ref_name = %task_def.task_reference_name,
@@ -449,11 +463,56 @@ impl WorkflowEngine {
             EngineError::InvalidState("SUB_WORKFLOW task missing sub_workflow_param".into())
         })?;
 
+        if params.name.contains("${") {
+            let name = Value::String(std::mem::take(&mut params.name));
+            let context = self
+                .expression_context(workflow_id, &name.to_string(), input)
+                .await?;
+            params.name = match resolve(&name, &context) {
+                Value::String(name) => name,
+                other => other.to_string(),
+            };
+        }
+        // The definition may have been made by a task before this one.
+        if let Some(Value::String(text)) = &params.workflow_definition
+            && text.contains("${")
+        {
+            let definition = Value::String(text.clone());
+            let context = self.expression_context(workflow_id, text, input).await?;
+            params.workflow_definition = Some(resolve(&definition, &context));
+        }
+        let is_inline = params
+            .workflow_definition
+            .as_ref()
+            .is_some_and(Value::is_object);
+        if is_inline {
+            params.version = None;
+        } else if params.version.is_none() {
+            params.version = self
+                .get_workflow_def(&params.name, None)
+                .await
+                .ok()
+                .map(|def| def.version);
+        }
+
+        let child_input = self
+            .resolve_task_input(workflow_id, task_def, input)
+            .await?;
+        let task_input = serde_json::json!({
+            "subWorkflowName": params.name,
+            "subWorkflowVersion": params.version,
+            "subWorkflowTaskToDomain": params.task_to_domain,
+            "subWorkflowDefinition": params.workflow_definition,
+            "workflowInput": child_input,
+            "priority": params.priority,
+            "idempotencyKey": params.idempotency_key,
+            "idempotencyStrategy": params.idempotency_strategy,
+        });
         let (task_id, is_new) = self
             .insert_task_record(
                 workflow_id,
                 task_def,
-                input,
+                &task_input,
                 seq,
                 "IN_PROGRESS",
                 &Value::Object(Default::default()),
@@ -470,6 +529,62 @@ impl WorkflowEngine {
             return Ok(());
         }
 
+        // The child runs on the task's own input parameters.
+        let parent = self.get_workflow_status(workflow_id, false).await?;
+        let child_req = StartWorkflowRequest {
+            name: params.name.clone(),
+            version: params.version.unwrap_or(0),
+            input: child_input,
+            correlation_id: parent.correlation_id,
+            priority: params
+                .priority
+                .as_ref()
+                .and_then(Value::as_i64)
+                .map_or(parent.priority, |p| p as i32),
+            task_to_domain: params
+                .task_to_domain
+                .clone()
+                .unwrap_or(parent.task_to_domain),
+            workflow_def: params
+                .workflow_definition
+                .clone()
+                .filter(Value::is_object)
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| {
+                    EngineError::InvalidInput(format!("Invalid workflowDefinition: {e}"))
+                })?,
+            ..Default::default()
+        };
+        let child_id = match self
+            .start_child_workflow(workflow_id, &task_id, child_req)
+            .await
+        {
+            Ok(child_id) => child_id,
+            // Trying again would not help, so this ends the task.
+            Err(e @ (EngineError::NotFound(_) | EngineError::InvalidInput(_))) => {
+                self.fail_task(workflow_id, &task_id, &e.to_string())
+                    .await?;
+                self.note_ended_early(workflow_id);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        tracing::info!(
+            workflow_id = %workflow_id,
+            child_id = %child_id,
+            "SUB_WORKFLOW started"
+        );
+        Ok(())
+    }
+
+    /// Start the workflow of a SUB_WORKFLOW task and link the two.
+    pub(crate) async fn start_child_workflow(
+        &self,
+        workflow_id: &str,
+        task_id: &str,
+        req: StartWorkflowRequest,
+    ) -> Result<String, EngineError> {
         // CRITICAL: parent linkage must be set ATOMICALLY with the child
         // workflow INSERT. If we started the child first and UPDATEd
         // parent_workflow_id afterwards, at high worker concurrency the child
@@ -477,30 +592,20 @@ impl WorkflowEngine {
         // would observe parent_workflow_id=NULL and silently skip notifying
         // the parent — the parent's SUB_WORKFLOW task would then stay
         // IN_PROGRESS until the sweep timed it out.
-        let child_req = StartWorkflowRequest {
-            name: params.name.clone(),
-            version: params.version.unwrap_or(1),
-            input: input.clone(),
-            correlation_id: None,
-            priority: 0,
-            task_to_domain: Default::default(),
-            workflow_def: None,
-            external_input_payload_storage_path: None,
-            created_by: None,
-            idempotency_key: None,
-            idempotency_strategy: None,
-            tags: vec![],
-            parent_workflow_id: Some(workflow_id.to_string()),
-            parent_workflow_task_id: Some(task_id.clone()),
-        };
-        let child_id = self.start_workflow(&child_req).await?;
+        let child_id = self
+            .start_workflow(&StartWorkflowRequest {
+                parent_workflow_id: Some(workflow_id.to_string()),
+                parent_workflow_task_id: Some(task_id.to_string()),
+                ..req
+            })
+            .await?;
 
         // Update the parent's task with the child's id (on parent's shard).
         let parent_db = self.shards.shard_for(workflow_id);
         if let Err(e) =
             // A child made of system tasks may already have completed this task.
             sqlx::query("UPDATE task SET sub_workflow_id = $2, output_data = CASE WHEN status = 'IN_PROGRESS' THEN $3 ELSE output_data END WHERE task_id = $1")
-                .bind(&task_id)
+                .bind(task_id)
                 .bind(&child_id)
                 .bind(serde_json::json!({ "subWorkflowId": &child_id }))
                 .execute(parent_db)
@@ -509,19 +614,13 @@ impl WorkflowEngine {
             tracing::error!(task_id = %task_id, child_id = %child_id, error = %e, "Failed to link parent task→child, failing sub-workflow task");
             self.fail_task(
                 workflow_id,
-                &task_id,
+                task_id,
                 &format!("Failed to set sub_workflow_id on parent task: {e}"),
             )
             .await?;
             return Err(EngineError::Database(e.to_string()));
         }
-
-        tracing::info!(
-            workflow_id = %workflow_id,
-            child_id = %child_id,
-            "SUB_WORKFLOW started"
-        );
-        Ok(())
+        Ok(child_id)
     }
 
     /// Worker / simple task — insert a SCHEDULED record and push to Redis.
@@ -532,11 +631,29 @@ impl WorkflowEngine {
         input: &Value,
         seq: i32,
     ) -> Result<(), EngineError> {
+        let registered = self.get_task_def(&task_def.name).await.ok();
+        let template = registered.as_ref().map(|def| &def.input_template);
+        let task_input = match template.filter(|template| !template.is_empty()) {
+            Some(template) => {
+                let mut merged = task_def.clone();
+                for (name, value) in template {
+                    merged
+                        .input_parameters
+                        .entry(name.clone())
+                        .or_insert_with(|| value.clone());
+                }
+                self.resolve_task_input(workflow_id, &merged, input).await?
+            }
+            None => {
+                self.resolve_task_input(workflow_id, task_def, input)
+                    .await?
+            }
+        };
         let (task_id, is_new) = self
             .insert_task_record(
                 workflow_id,
                 task_def,
-                input,
+                &task_input,
                 seq,
                 "SCHEDULED",
                 &Value::Object(Default::default()),
@@ -565,21 +682,20 @@ impl WorkflowEngine {
 
         // Inject env_vars from task definition into the task row
         if is_new
-            && let Ok(td) = self.get_task_def(&task_def.name).await
-            && let Some(env) = &td.env_vars
+            && let Some(td) = registered
+            && let Some(env) = super::rows::env_of_worker(&td)
         {
             let db = self.shards.shard_for(workflow_id);
             let _ = sqlx::query("UPDATE task SET env_vars = $2 WHERE task_id = $1")
                 .bind(&task_id)
-                .bind(env)
+                .bind(&env)
                 .execute(db)
                 .await;
         }
 
         if is_new {
             self.set_task_routing(&task_id, workflow_id).await?;
-            self.queue
-                .enqueue(&queue_name, &task_id)
+            self.enqueue_task(&queue_name, &task_id)
                 .await
                 .map_err(|e| {
                     tracing::error!(
@@ -609,8 +725,7 @@ impl WorkflowEngine {
                     "Re-enqueuing existing SCHEDULED task (possible lost enqueue)"
                 );
                 self.set_task_routing(&task_id, workflow_id).await?;
-                self.queue
-                    .enqueue(&queue_name, &task_id)
+                self.enqueue_task(&queue_name, &task_id)
                     .await
                     .map_err(|e| {
                         tracing::error!(
@@ -651,23 +766,30 @@ impl WorkflowEngine {
         select_task_domain(v.as_str()?)
     }
 
-    /// Mark an existing task as COMPLETED by its task_id.
-    pub(crate) async fn complete_task_by_id(
+    /// Complete a JOIN. Its output holds the output of every joined task. That of an
+    /// agent's tool comes with the name of the tool.
+    pub(crate) async fn complete_join(
         &self,
         workflow_id: &str,
         task_id: &str,
+        join_on: &[String],
     ) -> Result<(), EngineError> {
-        let now = Utc::now();
-        let db = self.shards.shard_for(workflow_id);
         sqlx::query(
-            "UPDATE task SET status = 'COMPLETED', end_time = $2, update_time = $2 WHERE task_id = $1 AND status NOT IN ('COMPLETED', 'SKIPPED', 'COMPLETED_WITH_ERRORS', 'FAILED', 'TIMED_OUT', 'CANCELED')",
+            "UPDATE task SET status = 'COMPLETED', end_time = NOW(), update_time = NOW(), output_data = ( \
+                 SELECT COALESCE(jsonb_object_agg(reference_task_name, \
+                     CASE WHEN input_data ? '_agent_tool_name' THEN jsonb_build_object( \
+                         '_agent_tool_name', input_data->'_agent_tool_name', '_agent_tool_output', output_data) \
+                     ELSE output_data END ORDER BY seq, retry_count), '{}') \
+                 FROM task WHERE workflow_instance_id = $2 AND reference_task_name = ANY($3)) \
+             WHERE task_id = $1 AND status = 'IN_PROGRESS'",
         )
         .bind(task_id)
-        .bind(now)
-        .execute(db)
+        .bind(workflow_id)
+        .bind(join_on)
+        .execute(self.shards.shard_for(workflow_id))
         .await
         .map_err(|e| {
-            tracing::error!(workflow_id = %workflow_id, task_id = %task_id, error = %e, "DB error while completing task by ID");
+            tracing::error!(workflow_id = %workflow_id, task_id = %task_id, error = %e, "DB error while completing a JOIN");
             EngineError::Database(e.to_string())
         })?;
         Ok(())
@@ -677,7 +799,7 @@ impl WorkflowEngine {
 
     /// TERMINATE — immediately end the workflow with a given status.
     /// Input parameters:
-    ///   terminationStatus: "COMPLETED" | "FAILED" (default "FAILED")
+    ///   terminationStatus: "COMPLETED" | "FAILED" | "TERMINATED" (default "FAILED")
     ///   terminationReason: optional string
     ///   workflowOutput: optional JSON value to set as workflow output
     pub(crate) async fn handle_terminate_task(
@@ -707,45 +829,52 @@ impl WorkflowEngine {
             .cloned()
             .unwrap_or(Value::Object(Default::default()));
 
-        let output = serde_json::json!({
-            "terminationStatus": term_status,
-            "terminationReason": &reason,
-        });
-
-        let (_task_id, _is_new) = self
+        let wf_output = match wf_output {
+            Value::Object(fields) => Value::Object(fields),
+            other => serde_json::json!({ "output": other }),
+        };
+        let (task_id, _is_new) = self
             .insert_task_record(
                 workflow_id,
                 task_def,
                 &task_input,
                 seq,
                 "COMPLETED",
-                &output,
+                &wf_output,
                 None,
             )
             .await?;
+        let term_status = match term_status {
+            "COMPLETED" | "TERMINATED" => term_status,
+            _ => "FAILED",
+        };
+        let reason = if reason.is_empty() {
+            format!("Workflow is {term_status} by TERMINATE task: {task_id}")
+        } else {
+            reason
+        };
 
         let db = self.shards.shard_for(workflow_id);
-        let now = Utc::now();
-
         if term_status == "COMPLETED" {
-            sqlx::query(
-                "UPDATE workflow SET status = 'COMPLETED', end_time = $2, update_time = $2, output = $3, reason_for_incompletion = $4 WHERE workflow_id = $1 AND status = 'RUNNING'",
+            let ended = sqlx::query(
+                "UPDATE workflow SET status = 'COMPLETED', end_time = NOW(), update_time = NOW(), output = $2, reason_for_incompletion = $3 WHERE workflow_id = $1 AND status = 'RUNNING'",
             )
             .bind(workflow_id)
-            .bind(now)
             .bind(&wf_output)
-            .bind(if reason.is_empty() { None } else { Some(&reason) })
+            .bind(&reason)
             .execute(db)
             .await
             .map_err(|e| EngineError::Database(e.to_string()))?;
-
-            tracing::info!(workflow_id = %workflow_id, "TERMINATE task — workflow completed");
+            if ended.rows_affected() > 0 {
+                crate::metrics::record_workflow_completed();
+                self.cancel_open_tasks(workflow_id, Some(&reason)).await?;
+                Box::pin(self.try_complete_parent_sub_workflow(workflow_id, &wf_output)).await?;
+            }
         } else {
-            self.fail_workflow(workflow_id, Some(&reason), "FAILED")
+            self.end_workflow(workflow_id, Some(&reason), term_status, Some(&wf_output))
                 .await?;
-            tracing::info!(workflow_id = %workflow_id, reason = %reason, "TERMINATE task — workflow failed");
         }
-
+        tracing::info!(workflow_id = %workflow_id, status = %term_status, reason = %reason, "TERMINATE task ended the workflow");
         Ok(())
     }
 
@@ -796,7 +925,6 @@ impl WorkflowEngine {
         .await
         .map_err(|e| EngineError::Database(e.to_string()))?;
 
-        // Auto-complete the task with the merged variables as output
         let (_task_id, _is_new) = self
             .insert_task_record(
                 workflow_id,
@@ -804,7 +932,7 @@ impl WorkflowEngine {
                 &task_input,
                 seq,
                 "COMPLETED",
-                &merged,
+                &Value::Object(Default::default()),
                 None,
             )
             .await?;
@@ -861,6 +989,7 @@ impl WorkflowEngine {
             .get("http_request")
             .cloned()
             .unwrap_or_else(|| task_input.clone());
+        let http_req = super::env_store::with_secrets(http_req);
 
         let uri = http_req.get("uri").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -929,39 +1058,58 @@ impl WorkflowEngine {
         let (task_status, output, reason) = match req_builder.send().await {
             Ok(response) => {
                 let status_code = response.status().as_u16();
-                let resp_headers: HashMap<String, String> = response
-                    .headers()
-                    .iter()
-                    .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-                    .collect();
-                let resp_body: Value = response.json().await.unwrap_or(Value::Null);
+                let reason_phrase = response.status().canonical_reason().unwrap_or("");
+                let mut resp_headers: HashMap<String, Vec<String>> = HashMap::new();
+                for (name, value) in response.headers() {
+                    resp_headers
+                        .entry(header_name(name.as_str()))
+                        .or_default()
+                        .push(String::from_utf8_lossy(value.as_bytes()).into_owned());
+                }
+                let text = response.text().await.unwrap_or_default();
+                let resp_body = if text.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.clone()))
+                };
 
                 let output = serde_json::json!({
                     "response": {
                         "statusCode": status_code,
+                        "reasonPhrase": reason_phrase,
                         "headers": resp_headers,
                         "body": resp_body,
                     }
                 });
 
-                if (200..400).contains(&status_code) {
+                if (200..300).contains(&status_code) {
                     tracing::info!(workflow_id = %workflow_id, status_code = status_code, uri = %uri, "HTTP task completed");
                     ("COMPLETED", output, None)
                 } else {
-                    tracing::warn!(workflow_id = %workflow_id, status_code = status_code, uri = %uri, "HTTP task failed with non-2xx/3xx status");
+                    tracing::warn!(workflow_id = %workflow_id, status_code = status_code, uri = %uri, "HTTP task failed with non-2xx status");
                     (
                         "FAILED",
                         output,
-                        Some(format!("HTTP request returned status {status_code}")),
+                        Some(format!(
+                            "Failed to invoke HTTP task due to: {status_code} on {method} request for \"{uri}\": \"{text}\""
+                        )),
                     )
                 }
             }
             Err(e) => {
                 tracing::error!(workflow_id = %workflow_id, uri = %uri, error = %e, "HTTP task request failed");
+                // The error itself only says that sending failed.
+                let mut causes = vec![format!("I/O error on {method} request for \"{uri}\"")];
+                let mut cause = std::error::Error::source(&e);
+                while let Some(e) = cause {
+                    causes.push(e.to_string());
+                    cause = e.source();
+                }
+                let error = causes.join(": ");
                 (
                     "FAILED",
-                    Value::Object(Default::default()),
-                    Some(format!("HTTP request failed: {e}")),
+                    serde_json::json!({ "response": &error }),
+                    Some(format!("Failed to invoke HTTP task due to: {error}")),
                 )
             }
         };
@@ -983,11 +1131,8 @@ impl WorkflowEngine {
 
     // ── WAIT ─────────────────────────────────────────────────────────────
 
-    /// WAIT — create task in IN_PROGRESS. The task stays in-progress until
-    /// an external signal completes it (via the complete-task API) or the
-    /// sweeper times it out.
-    /// Input parameters (optional):
-    ///   duration: e.g. "10s", "5m", "1h" — auto-complete after duration (future: sweeper)
+    /// WAIT — ends after `duration` ("10s", "1 day 2 hours"), at `until`
+    /// ("yyyy-MM-dd HH:mm z"), or when it is updated or signalled from outside.
     pub(crate) async fn handle_wait_task(
         &self,
         workflow_id: &str,
@@ -998,21 +1143,177 @@ impl WorkflowEngine {
         let task_input = self
             .resolve_task_input(workflow_id, task_def, input)
             .await?;
-
-        let (_task_id, _is_new) = self
-            .insert_task_record(
-                workflow_id,
-                task_def,
-                &task_input,
-                seq,
-                "IN_PROGRESS",
-                &Value::Object(Default::default()),
-                None,
-            )
+        let end = match super::waits::wait_end(&task_input, Utc::now()) {
+            Ok(end) => end,
+            Err(reason) => {
+                return self
+                    .insert_failed_task(workflow_id, task_def, &task_input, seq, &reason)
+                    .await;
+            }
+        };
+        let (task_id, is_new) = self
+            .insert_waiting_task(workflow_id, task_def, &task_input, seq)
             .await?;
-
-        tracing::info!(workflow_id = %workflow_id, ref_name = %task_def.task_reference_name, "WAIT task created — awaiting external signal");
+        if is_new && end.is_some() {
+            sqlx::query("UPDATE task SET enqueue_at = $2 WHERE task_id = $1")
+                .bind(&task_id)
+                .bind(end)
+                .execute(self.shards.shard_for(workflow_id))
+                .await
+                .map_err(|e| EngineError::Database(e.to_string()))?;
+        }
+        tracing::info!(workflow_id = %workflow_id, ref_name = %task_def.task_reference_name, until = ?end, "WAIT task created");
         Ok(())
+    }
+
+    /// HUMAN — stays IN_PROGRESS until somebody updates the task.
+    pub(crate) async fn handle_human_task(
+        &self,
+        workflow_id: &str,
+        task_def: &WorkflowTask,
+        input: &Value,
+        seq: i32,
+    ) -> Result<(), EngineError> {
+        let task_input = self
+            .resolve_task_input(workflow_id, task_def, input)
+            .await?;
+        self.insert_waiting_task(workflow_id, task_def, &task_input, seq)
+            .await?;
+        Ok(())
+    }
+
+    async fn insert_waiting_task(
+        &self,
+        workflow_id: &str,
+        task_def: &WorkflowTask,
+        task_input: &Value,
+        seq: i32,
+    ) -> Result<(String, bool), EngineError> {
+        self.insert_task_record(
+            workflow_id,
+            task_def,
+            task_input,
+            seq,
+            "IN_PROGRESS",
+            &Value::Object(Default::default()),
+            None,
+        )
+        .await
+    }
+
+    /// NOOP — completes at once.
+    pub(crate) async fn handle_noop_task(
+        &self,
+        workflow_id: &str,
+        task_def: &WorkflowTask,
+        input: &Value,
+        seq: i32,
+    ) -> Result<(), EngineError> {
+        let task_input = self
+            .resolve_task_input(workflow_id, task_def, input)
+            .await?;
+        let output = Value::Object(Default::default());
+        self.insert_task_record(
+            workflow_id,
+            task_def,
+            &task_input,
+            seq,
+            "COMPLETED",
+            &output,
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// START_WORKFLOW — start the workflow described by `startWorkflow` and
+    /// complete without waiting for it.
+    pub(crate) async fn handle_start_workflow_task(
+        &self,
+        workflow_id: &str,
+        task_def: &WorkflowTask,
+        input: &Value,
+        seq: i32,
+    ) -> Result<(), EngineError> {
+        let task_input = self
+            .resolve_task_input(workflow_id, task_def, input)
+            .await?;
+        let request = task_input
+            .get("startWorkflow")
+            .cloned()
+            .ok_or_else(|| "Missing 'startWorkflow' in input data.".to_string())
+            .and_then(|r| {
+                serde_json::from_value::<StartWorkflowRequest>(r)
+                    .map_err(|e| format!("Error reading 'startWorkflow': {e}"))
+            });
+        let request = match request {
+            Ok(request) => request,
+            Err(reason) => {
+                return self
+                    .insert_failed_task(workflow_id, task_def, &task_input, seq, &reason)
+                    .await;
+            }
+        };
+        // The row comes first, so that only one caller starts the workflow.
+        let (task_id, is_new) = self
+            .insert_waiting_task(workflow_id, task_def, &task_input, seq)
+            .await?;
+        if !is_new {
+            return Ok(());
+        }
+        match Box::pin(self.start_workflow(&request)).await {
+            Ok(started) => {
+                sqlx::query(
+                    "UPDATE task SET status = 'COMPLETED', output_data = $2, end_time = NOW(), update_time = NOW() WHERE task_id = $1",
+                )
+                .bind(&task_id)
+                .bind(serde_json::json!({ "workflowId": started }))
+                .execute(self.shards.shard_for(workflow_id))
+                .await
+                .map_err(|e| EngineError::Database(e.to_string()))?;
+                Ok(())
+            }
+            Err(e) => self.fail_task(workflow_id, &task_id, &e.to_string()).await,
+        }
+    }
+
+    /// JSON_JQ_TRANSFORM — run the jq program in `queryExpression` on the input.
+    /// The output has the first `result` and all of them in `resultList`.
+    pub(crate) async fn handle_jq_task(
+        &self,
+        workflow_id: &str,
+        task_def: &WorkflowTask,
+        input: &Value,
+        seq: i32,
+    ) -> Result<(), EngineError> {
+        let task_input = self
+            .resolve_task_input(workflow_id, task_def, input)
+            .await?;
+        let results = match task_input.get("queryExpression").and_then(Value::as_str) {
+            Some(program) => super::jq::run(program, &task_input).await,
+            None => Err("Missing 'queryExpression' in input parameters".to_string()),
+        };
+        match results {
+            Ok(results) => {
+                let output =
+                    serde_json::json!({ "result": results.first(), "resultList": results });
+                self.insert_task_record(
+                    workflow_id,
+                    task_def,
+                    &task_input,
+                    seq,
+                    "COMPLETED",
+                    &output,
+                    None,
+                )
+                .await?;
+                Ok(())
+            }
+            Err(reason) => {
+                self.insert_failed_task(workflow_id, task_def, &task_input, seq, &reason)
+                    .await
+            }
+        }
     }
 
     // ── DO_WHILE ─────────────────────────────────────────────────────────
@@ -1042,7 +1343,15 @@ impl WorkflowEngine {
         };
         let output = serde_json::json!({ "iteration": iteration });
         let (_task_id, is_new) = self
-            .insert_resolved_task(workflow_id, task_def, &task_input, seq, status, &output)
+            .insert_task_record(
+                workflow_id,
+                task_def,
+                &task_input,
+                seq,
+                status,
+                &output,
+                None,
+            )
             .await?;
 
         if is_new && iteration == 1 {
@@ -1164,6 +1473,30 @@ impl WorkflowEngine {
             .await?;
 
         let sink = task_def.sink.as_deref().unwrap_or("conductor_events");
+        let workflow = self.get_workflow_status(workflow_id, false).await?;
+        let event = match sink {
+            "conductor" => format!(
+                "conductor:{}:{}",
+                workflow.workflow_name, task_def.task_reference_name
+            ),
+            other => other.to_string(),
+        };
+        let mut output = task_input.clone();
+        for (name, value) in [
+            ("workflowInstanceId", serde_json::json!(workflow_id)),
+            ("workflowType", serde_json::json!(workflow.workflow_name)),
+            (
+                "workflowVersion",
+                serde_json::json!(workflow.workflow_version),
+            ),
+            ("correlationId", serde_json::json!(workflow.correlation_id)),
+            ("taskToDomain", serde_json::json!(workflow.task_to_domain)),
+            ("asyncComplete", serde_json::json!(task_def.async_complete)),
+            ("sink", serde_json::json!(sink)),
+            ("event_produced", serde_json::json!(event)),
+        ] {
+            output[name] = value;
+        }
 
         let event_payload = serde_json::json!({
             "workflowId": workflow_id,
@@ -1178,7 +1511,6 @@ impl WorkflowEngine {
 
         match self.queue.produce(sink, &payload_str).await {
             Ok(()) => {
-                let output = serde_json::json!({ "event": { "sink": sink, "published": true } });
                 let (_task_id, _is_new) = self
                     .insert_task_record(
                         workflow_id,
@@ -1193,7 +1525,7 @@ impl WorkflowEngine {
                 tracing::info!(workflow_id = %workflow_id, sink = %sink, "EVENT task published and completed");
             }
             Err(e) => {
-                let output = serde_json::json!({ "event": { "sink": sink, "published": false, "error": e } });
+                output["error"] = serde_json::json!(e);
                 let (task_id, _) = self
                     .insert_task_record(
                         workflow_id,
@@ -1254,24 +1586,17 @@ impl WorkflowEngine {
                 ))
             })?;
 
-        // Build a cloned WorkflowTask with the resolved name and type SIMPLE
+        // The name can be one of the engine's own types. Anything else is a worker task.
         let mut resolved_def = task_def.clone();
         resolved_def.name = resolved_task_name.clone();
-        resolved_def.task_type = "SIMPLE".to_string();
-
-        // Remove the dynamic param from the input so it doesn't get passed to the worker
-        let worker_input = if let Value::Object(mut map) = resolved_input {
-            map.remove(param_name);
-            Value::Object(map)
-        } else {
-            resolved_input
+        resolved_def.task_type = match resolved_task_name.as_str() {
+            "HTTP" | "NOOP" | "INLINE" | "LAMBDA" | "EVENT" | "WAIT" | "HUMAN"
+            | "JSON_JQ_TRANSFORM" | "SUB_WORKFLOW" | "START_WORKFLOW" | "SET_VARIABLE"
+            | "TERMINATE" => resolved_task_name.clone(),
+            name if super::agent::task::is_agent_task(name) => resolved_task_name.clone(),
+            _ => "SIMPLE".to_string(),
         };
-
-        // Override inputParameters to empty so insert_task_record uses our resolved worker_input directly
-        resolved_def.input_parameters = std::collections::HashMap::new();
-
-        self.create_and_queue_worker_task(workflow_id, &resolved_def, &worker_input, seq)
-            .await?;
+        Box::pin(self.schedule_tasks(workflow_id, &[resolved_def], input, seq)).await?;
 
         tracing::info!(
             workflow_id = %workflow_id,
@@ -1308,174 +1633,44 @@ impl WorkflowEngine {
             .resolve_task_input(workflow_id, task_def, input)
             .await?;
 
-        // Collect dynamic tasks with per-task input parameters attached.
-        // We later schedule them with the parent workflow input context so
-        // expressions like ${workflow.input.foo} resolve correctly.
-        let mut forked_tasks: Vec<WorkflowTask> = Vec::new();
-
-        if let Some(param_name) = &task_def.dynamic_fork_join_tasks_param {
-            // Format 1: single param with array of {taskRefName, taskType, name, input}
-            let tasks_value = resolved_input.get(param_name.as_str()).ok_or_else(|| {
-                tracing::error!(
-                    workflow_id = %workflow_id,
-                    ref_name = %task_def.task_reference_name,
-                    param = %param_name,
-                    "DYNAMIC_FORK_JOIN: could not find param in resolved input"
-                );
-                EngineError::NotFound(format!(
-                    "DYNAMIC_FORK_JOIN '{}': param '{}' not found in input",
-                    task_def.task_reference_name, param_name
-                ))
-            })?;
-
-            let tasks_arr = tasks_value.as_array().ok_or_else(|| {
-                EngineError::InvalidState(format!(
-                    "DYNAMIC_FORK_JOIN '{}': param '{}' is not an array",
-                    task_def.task_reference_name, param_name
-                ))
-            })?;
-
-            for item in tasks_arr {
-                let ref_name = item
-                    .get("taskReferenceName")
-                    .or_else(|| item.get("taskRefName"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("unknown");
-                let task_type = item
-                    .get("type")
-                    .or_else(|| item.get("taskType"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("SIMPLE");
-                let task_name = item
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(ref_name);
-                let task_input = item
-                    .get("input")
-                    .or_else(|| item.get("inputParameters"))
-                    .cloned()
-                    .unwrap_or(Value::Object(Default::default()));
-
-                let input_parameters = task_input
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-
-                let wt = WorkflowTask {
-                    name: task_name.to_string(),
-                    task_reference_name: ref_name.to_string(),
-                    task_type: task_type.to_string(),
-                    description: None,
-                    input_parameters,
-                    optional: false,
-                    start_delay: 0,
-                    sub_workflow_param: None,
-                    join_on: Vec::new(),
-                    fork_tasks: Vec::new(),
-                    decision_cases: Default::default(),
-                    default_case: Vec::new(),
-                    case_expression: None,
-                    case_value_param: None,
-                    loop_condition: None,
-                    loop_over: Vec::new(),
-                    retry_count: None,
-                    evaluator_type: None,
-                    expression: None,
-                    script_expression: None,
-                    dynamic_task_name_param: None,
-                    dynamic_fork_join_tasks_param: None,
-                    dynamic_fork_tasks_param: None,
-                    dynamic_fork_tasks_input_param_name: None,
-                    sink: None,
-                    task_definition: None,
-                    rate_limited: None,
-                    default_exclusive_join_task: Vec::new(),
-                    async_complete: false,
-                    on_state_change: None,
-                    join_status: None,
-                    cache_config: None,
-                    permissive: None,
-                    ..Default::default()
-                };
-                forked_tasks.push(wt);
+        let mut forked_tasks = match dynamic_branches(task_def, &resolved_input) {
+            Ok(tasks) => tasks,
+            Err(reason) => {
+                return self
+                    .fail_workflow(workflow_id, Some(&reason), "FAILED")
+                    .await;
             }
-        } else if let Some(tasks_param) = &task_def.dynamic_fork_tasks_param {
-            // Format 2: separate task defs + input map
-            let tasks_value = resolved_input.get(tasks_param.as_str()).ok_or_else(|| {
-                EngineError::NotFound(format!(
-                    "DYNAMIC_FORK_JOIN '{}': param '{}' not found",
-                    task_def.task_reference_name, tasks_param
-                ))
-            })?;
+        };
 
-            let input_param_name = task_def
-                .dynamic_fork_tasks_input_param_name
-                .as_deref()
-                .unwrap_or("forkedTasksInputs");
-
-            let inputs_map = resolved_input
-                .get(input_param_name)
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default();
-
-            let tasks_arr = tasks_value.as_array().ok_or_else(|| {
-                EngineError::InvalidState(format!(
-                    "DYNAMIC_FORK_JOIN '{}': param '{}' is not an array",
-                    task_def.task_reference_name, tasks_param
-                ))
-            })?;
-
-            for item in tasks_arr {
-                let mut wt: WorkflowTask = serde_json::from_value(item.clone()).map_err(|e| {
-                    EngineError::InvalidState(format!(
-                        "DYNAMIC_FORK_JOIN: invalid task definition: {e}"
-                    ))
-                })?;
-                let task_input = inputs_map
-                    .get(&wt.task_reference_name)
-                    .cloned()
-                    .unwrap_or(Value::Object(Default::default()));
-
-                // Merge per-task input map (format 2) into the task definition
-                // inputParameters so branch tasks resolve against parent input.
-                if let Some(obj) = task_input.as_object() {
-                    for (k, v) in obj {
-                        wt.input_parameters.insert(k.clone(), v.clone());
-                    }
-                }
-
-                forked_tasks.push(wt);
+        // Inside a loop, every iteration needs branches of its own.
+        if let Some(name) = strip_iteration(&task_def.task_reference_name) {
+            let iteration = &task_def.task_reference_name[name.len()..];
+            for task in &mut forked_tasks {
+                task.task_reference_name += iteration;
             }
-        } else {
-            return Err(EngineError::InvalidState(format!(
-                "DYNAMIC_FORK_JOIN '{}': requires dynamicForkJoinTasksParam or dynamicForkTasksParam",
-                task_def.task_reference_name
-            )));
         }
 
-        if forked_tasks.is_empty() {
-            return Err(EngineError::InvalidState(format!(
-                "DYNAMIC_FORK_JOIN '{}': resolved to zero tasks",
-                task_def.task_reference_name
-            )));
-        }
-
-        // Complete the fork task itself
-        let fork_output = serde_json::json!({
-            "forkedBranches": forked_tasks.len(),
-            "forkedTaskRefs": forked_tasks.iter().map(|t| &t.task_reference_name).collect::<Vec<_>>(),
-        });
+        // The fork is recorded like a static one.
+        let mut fork_input = resolved_input;
+        fork_input["forkedTasks"] = forked_tasks
+            .iter()
+            .map(|t| t.task_reference_name.as_str())
+            .collect();
+        fork_input["forkedTaskDefs"] = serde_json::json!(forked_tasks);
+        let record = WorkflowTask {
+            name: task_def.name.clone(),
+            task_reference_name: task_def.task_reference_name.clone(),
+            task_type: "FORK".into(),
+            ..Default::default()
+        };
         let (_task_id, is_new) = self
             .insert_task_record(
                 workflow_id,
-                task_def,
-                &resolved_input,
+                &record,
+                &fork_input,
                 seq,
                 "COMPLETED",
-                &fork_output,
+                &Value::Object(Default::default()),
                 None,
             )
             .await?;
@@ -1512,7 +1707,7 @@ impl WorkflowEngine {
 
         // Auto-create and schedule a JOIN task — check if the next task in the
         // definition is already a JOIN, otherwise synthesize one.
-        let mut join_task = if parent_tasks.len() > 1 && parent_tasks[1].task_type == "JOIN" {
+        let join_task = if parent_tasks.len() > 1 && parent_tasks[1].task_type == "JOIN" {
             let mut jt = parent_tasks[1].clone();
             jt.join_on = join_on.clone();
             jt
@@ -1554,10 +1749,6 @@ impl WorkflowEngine {
                 ..Default::default()
             }
         };
-        join_task
-            .input_parameters
-            .insert("joinOn".to_string(), serde_json::json!(join_on));
-
         self.handle_join_task(workflow_id, &join_task, input, seq + 1000)
             .await?;
 
@@ -1645,10 +1836,19 @@ impl WorkflowEngine {
 
             // Schedule sub-task (respect parallelism: schedule up to `parallelism` at once)
             if idx < parallelism {
-                self.create_and_queue_worker_task(workflow_id, &sub_task, &sub_input, sub_seq)
-                    .await?;
+                self.create_and_queue_worker_task(
+                    workflow_id,
+                    &with_input(&sub_task, &sub_input),
+                    &sub_input,
+                    sub_seq,
+                )
+                .await?;
             } else {
                 // Create as SCHEDULED but don't queue — will be picked up by advance
+                let sub_task = with_input(&sub_task, &sub_input);
+                let sub_input = self
+                    .resolve_task_input(workflow_id, &sub_task, &sub_input)
+                    .await?;
                 self.insert_task_record(
                     workflow_id,
                     &sub_task,
@@ -1760,13 +1960,14 @@ impl WorkflowEngine {
                     .await;
             }
         };
-        self.insert_resolved_task(
+        self.insert_task_record(
             workflow_id,
             task_def,
             &task_input,
             seq,
             "COMPLETED",
             &output,
+            None,
         )
         .await?;
 
@@ -1781,23 +1982,76 @@ impl WorkflowEngine {
     // ── Shared helper ────────────────────────────────────────────────────
 
     /// Resolve task input parameters using template expressions.
-    async fn resolve_task_input(
+    pub(crate) async fn resolve_task_input(
         &self,
         workflow_id: &str,
         task_def: &WorkflowTask,
         input: &Value,
     ) -> Result<Value, EngineError> {
-        if task_def.input_parameters.is_empty() {
-            return Ok(input.clone());
-        }
-        let raw = serde_json::to_value(&task_def.input_parameters)
-            .unwrap_or_else(|_| Value::Object(Default::default()));
+        let raw = serde_json::json!(task_def.input_parameters);
         let raw_str = raw.to_string();
         if !raw_str.contains("${") {
             return Ok(raw);
         }
-        let task_outputs = self.task_outputs(workflow_id).await?;
-        Ok(resolve_value(&raw, input, &task_outputs, workflow_id))
+        let context = self
+            .expression_context(workflow_id, &raw_str, input)
+            .await?;
+        Ok(resolve(&raw, &context))
+    }
+
+    /// What the expressions in `template` can read: the workflow, and the last
+    /// attempt of every task. Only loads what they need.
+    pub(crate) async fn expression_context(
+        &self,
+        workflow_id: &str,
+        template: &str,
+        input: &Value,
+    ) -> Result<Value, EngineError> {
+        let db = self.shards.shard_for(workflow_id);
+        let db_err = |e: sqlx::Error| {
+            tracing::error!(workflow_id = %workflow_id, error = %e, "DB error fetching values for expressions");
+            EngineError::Database(e.to_string())
+        };
+        let (needs_tasks, needs_workflow) = needed_context(template);
+        let mut context = serde_json::Map::new();
+        if needs_tasks {
+            let tasks: Vec<(String, Value)> = sqlx::query_as(
+                "SELECT reference_task_name, jsonb_build_object( \
+                     'taskId', task_id, 'referenceTaskName', reference_task_name, 'taskType', task_type, \
+                     'taskDefName', task_def_name, 'status', status, 'input', input_data, 'output', output_data, \
+                     'retryCount', retry_count, 'workerId', worker_id, 'subWorkflowId', sub_workflow_id, \
+                     'reasonForIncompletion', reason_for_incompletion, \
+                     'scheduledTime', (EXTRACT(EPOCH FROM scheduled_time) * 1000)::bigint, \
+                     'startTime', (EXTRACT(EPOCH FROM start_time) * 1000)::bigint, \
+                     'endTime', (EXTRACT(EPOCH FROM end_time) * 1000)::bigint) \
+                 FROM task WHERE workflow_instance_id = $1 ORDER BY seq, retry_count",
+            )
+            .bind(workflow_id)
+            .fetch_all(db)
+            .await
+            .map_err(db_err)?;
+            context.extend(tasks);
+            add_loop_aliases(&mut context);
+        }
+        let mut workflow = serde_json::json!({ "workflowId": workflow_id, "input": input });
+        if needs_workflow {
+            workflow = sqlx::query_scalar(
+                "SELECT $2 || jsonb_build_object( \
+                     'correlationId', correlation_id, 'workflowType', workflow_name, 'version', workflow_version, \
+                     'status', status, 'variables', variables, 'output', output, 'priority', priority, \
+                     'parentWorkflowId', parent_workflow_id, 'parentWorkflowTaskId', parent_workflow_task_id, \
+                     'reasonForIncompletion', reason_for_incompletion, \
+                     'startTime', (EXTRACT(EPOCH FROM start_time) * 1000)::bigint) \
+                 FROM workflow WHERE workflow_id = $1",
+            )
+            .bind(workflow_id)
+            .bind(&workflow)
+            .fetch_one(db)
+            .await
+            .map_err(db_err)?;
+        }
+        context.insert("workflow".into(), workflow);
+        Ok(Value::Object(context))
     }
 
     /// Outputs that expressions can read, by reference name: those of finished
@@ -1851,6 +2105,91 @@ impl WorkflowEngine {
     }
 }
 
+/// `task`, with all of `input` as its parameters when it has none.
+pub(crate) fn with_input(task: &WorkflowTask, input: &Value) -> WorkflowTask {
+    let mut task = task.clone();
+    if let Value::Object(fields) = input
+        && task.input_parameters.is_empty()
+    {
+        task.input_parameters = fields.clone().into_iter().collect();
+    }
+    task
+}
+
+/// The tasks a dynamic fork runs, each with its own input parameters. They are
+/// scheduled like the workflow's other tasks, so expressions in them work.
+fn dynamic_branches(task_def: &WorkflowTask, input: &Value) -> Result<Vec<WorkflowTask>, String> {
+    let list_in = |param: &str| {
+        let value = input.get(param).unwrap_or(&Value::Null);
+        let invalid = || {
+            format!(
+                "Input '{param}' is invalid. Cannot deserialize a list of Workflow Tasks from '{value}'"
+            )
+        };
+        value
+            .as_array()
+            .ok_or_else(invalid)
+            .map(|list| (list, invalid()))
+    };
+
+    // One parameter with everything: `{taskReferenceName, type, name, input}`
+    if let Some(param) = &task_def.dynamic_fork_join_tasks_param {
+        let (list, _) = list_in(param)?;
+        let field = |item: &Value, names: [&str; 2]| {
+            names
+                .iter()
+                .find_map(|name| item.get(name)?.as_str().map(String::from))
+        };
+        return Ok(list
+            .iter()
+            .map(|item| {
+                let reference =
+                    field(item, ["taskReferenceName", "taskRefName"]).unwrap_or("unknown".into());
+                WorkflowTask {
+                    name: field(item, ["name", "taskName"]).unwrap_or_else(|| reference.clone()),
+                    task_type: field(item, ["type", "taskType"]).unwrap_or("SIMPLE".into()),
+                    task_reference_name: reference,
+                    input_parameters: item
+                        .get("input")
+                        .or_else(|| item.get("inputParameters"))
+                        .and_then(Value::as_object)
+                        .map(|fields| fields.clone().into_iter().collect())
+                        .unwrap_or_default(),
+                    ..Default::default()
+                }
+            })
+            .collect());
+    }
+
+    // The tasks in one parameter and their inputs, by reference name, in another
+    let Some(param) = &task_def.dynamic_fork_tasks_param else {
+        return Err(format!(
+            "Dynamic fork '{}' needs dynamicForkTasksParam or dynamicForkJoinTasksParam",
+            task_def.task_reference_name
+        ));
+    };
+    let (list, invalid) = list_in(param)?;
+    let inputs = input.get(
+        task_def
+            .dynamic_fork_tasks_input_param_name
+            .as_deref()
+            .unwrap_or("forkedTasksInputs"),
+    );
+    list.iter()
+        .map(|item| {
+            let mut task: WorkflowTask =
+                serde_json::from_value(item.clone()).map_err(|_| invalid.clone())?;
+            if let Some(fields) = inputs
+                .and_then(|inputs| inputs.get(&task.task_reference_name))
+                .and_then(Value::as_object)
+            {
+                task.input_parameters.extend(fields.clone());
+            }
+            Ok(task)
+        })
+        .collect()
+}
+
 /// The result of a LAMBDA or INLINE task. Conductor passes the expression and
 /// `evaluatorType` as input parameters. This engine also accepts them as fields
 /// of the task, where the expression may be plain JSON or the name of an input.
@@ -1871,14 +2210,45 @@ async fn evaluate_inline(task_def: &WorkflowTask, task_input: &Value) -> Result<
         return script::evaluate(expression, task_input).await;
     }
 
-    let Some(expression) = text("expression").or_else(|| text("scriptExpression")) else {
-        // Without an expression the input is passed through
-        return Ok(task_input.clone());
+    let Some(expression) = text("expression")
+        .or_else(|| text("scriptExpression"))
+        .filter(|expression| !expression.is_empty())
+    else {
+        let (field, kind) = match task_def.task_type.as_str() {
+            "LAMBDA" => ("scriptExpression", "Lambda"),
+            _ => ("expression", "Inline"),
+        };
+        return Err(format!(
+            "Empty '{field}' in {kind} task's input parameters. A non-empty String value must be provided."
+        ));
     };
     match text("evaluatorType").unwrap_or("javascript") {
         "javascript" | "graaljs" => script::evaluate(expression, task_input).await,
         "value-param" => Ok(task_input.get(expression).cloned().unwrap_or(Value::Null)),
         other => Err(format!("Unknown evaluator '{other}' in INLINE task")),
+    }
+}
+
+/// Header names arrive in lower case; expressions use the usual `Content-Type`.
+fn header_name(name: &str) -> String {
+    name.split('-')
+        .map(|part| {
+            let mut chars = part.chars();
+            chars.next().map_or(String::new(), |first| {
+                first.to_ascii_uppercase().to_string() + chars.as_str()
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Put a task's own id where its input asks for it.
+fn with_task_id(value: &mut Value, task_id: &str) {
+    match value {
+        Value::String(text) if text.contains(TASK_ID) => *text = text.replace(TASK_ID, task_id),
+        Value::Array(items) => items.iter_mut().for_each(|v| with_task_id(v, task_id)),
+        Value::Object(fields) => fields.values_mut().for_each(|v| with_task_id(v, task_id)),
+        _ => {}
     }
 }
 

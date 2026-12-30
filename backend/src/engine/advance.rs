@@ -3,9 +3,11 @@ use std::collections::HashMap;
 use chrono::Utc;
 use serde_json::Value;
 
+use super::agent::events::may_have_events;
+use super::agent::service::is_tracked;
 use super::error::EngineError;
 use super::execution::may_finish_at_once;
-use super::expression::{add_loop_aliases, loop_body, loop_iteration, resolve_output_parameters};
+use super::expression::{loop_body, loop_iteration, resolve_output_parameters};
 use super::{WorkflowEngine, is_task_failed, is_task_terminal};
 use crate::models::*;
 use deadpool_redis::redis;
@@ -19,6 +21,25 @@ enum Progress {
     Waiting,
     /// Tasks were scheduled that may already be finished: load them and look again.
     Changed,
+}
+
+/// Why a workflow ended when one of its tasks did not complete.
+pub(crate) fn task_failure(task_id: &str, workflow_status: &str, reason: Option<&str>) -> String {
+    format!(
+        "Task {task_id} failed with status: {workflow_status} and reason: '{}'",
+        reason.unwrap_or("null")
+    )
+}
+
+/// The case a SWITCH or DECISION chose. Tasks from before Conductor's field
+/// names were used have `selectedBranch`.
+fn selected_case(output: &Value) -> &str {
+    output
+        .get("selectedCase")
+        .or_else(|| output.pointer("/caseOutput/0"))
+        .or_else(|| output.get("selectedBranch"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
 }
 
 /// Seconds an advance lock survives without renewal, in case its holder dies.
@@ -142,12 +163,28 @@ impl WorkflowEngine {
     }
 
     async fn advance_workflow_inner(&self, workflow_id: &str) -> Result<(), EngineError> {
-        while self.advance_workflow_once(workflow_id).await? == Progress::Changed {}
-        Ok(())
+        let mut has_events = false;
+        let result = loop {
+            match self
+                .advance_workflow_once(workflow_id, &mut has_events)
+                .await
+            {
+                Ok(Progress::Changed) => {}
+                other => break other.map(drop),
+            }
+        };
+        if has_events {
+            self.publish_agent_events(workflow_id).await;
+        }
+        result
     }
 
-    async fn advance_workflow_once(&self, workflow_id: &str) -> Result<Progress, EngineError> {
-        let wf = self.get_workflow(workflow_id).await?;
+    async fn advance_workflow_once(
+        &self,
+        workflow_id: &str,
+        has_events: &mut bool,
+    ) -> Result<Progress, EngineError> {
+        let wf = self.load_workflow(workflow_id).await?;
         if wf.status != WorkflowStatus::Running {
             return Ok(Progress::Waiting);
         }
@@ -155,10 +192,16 @@ impl WorkflowEngine {
             tracing::error!(workflow_id = %workflow_id, "advance_workflow called but workflow has no embedded definition");
             return Ok(Progress::Waiting);
         };
+        if is_tracked(def) {
+            return Ok(Progress::Waiting);
+        }
+        *has_events = may_have_events(&wf, def);
 
         let task_map: HashMap<String, &TaskResult> = wf
             .tasks
             .iter()
+            // A retry of the workflow replaces these, so they count as not there.
+            .filter(|t| !t.retried)
             .map(|t| (t.reference_task_name.clone(), t))
             .collect();
 
@@ -209,6 +252,10 @@ impl WorkflowEngine {
             // Fire completion webhook if configured
             self.notify_webhooks(def, workflow_id, "COMPLETED", &output);
 
+            if std::mem::take(has_events) {
+                self.publish_agent_events(workflow_id).await;
+            }
+
             self.try_complete_parent_sub_workflow(workflow_id, &output)
                 .await?;
         }
@@ -242,37 +289,11 @@ impl WorkflowEngine {
         }
 
         // Read again: this advance may have completed tasks after loading `wf`.
-        // The last attempt of a retried task comes last.
-        let tasks: Vec<(String, String, Value, Value)> = sqlx::query_as(
-            "SELECT reference_task_name, status, input_data, output_data FROM task \
-             WHERE workflow_instance_id = $1 ORDER BY seq, retry_count",
-        )
-        .bind(workflow_id)
-        .fetch_all(db)
-        .await
-        .map_err(db_err)?;
-
-        let mut context = serde_json::Map::new();
-        for (reference_name, status, input, output) in tasks {
-            context.insert(
-                reference_name,
-                serde_json::json!({ "status": status, "input": input, "output": output }),
-            );
-        }
-        add_loop_aliases(&mut context);
-        context.insert(
-            "workflow".to_string(),
-            serde_json::json!({
-                "workflowId": workflow_id,
-                "correlationId": wf.correlation_id,
-                "input": wf.input,
-                "variables": wf.variables,
-            }),
-        );
-        Ok(resolve_output_parameters(
-            &def.output_parameters,
-            &Value::Object(context),
-        ))
+        let template = serde_json::json!(def.output_parameters).to_string();
+        let context = self
+            .expression_context(workflow_id, &template, &wf.input)
+            .await?;
+        Ok(resolve_output_parameters(&def.output_parameters, &context))
     }
 
     /// Recursively walk a sequence of definition tasks and schedule whatever
@@ -320,10 +341,10 @@ impl WorkflowEngine {
                         );
                         self.fail_workflow(
                             workflow_id,
-                            Some(&format!(
-                                "Task {} failed: {}",
-                                ref_name,
-                                task.reason_for_incompletion.as_deref().unwrap_or("unknown")
+                            Some(&task_failure(
+                                &task.task_id,
+                                wf_status,
+                                task.reason_for_incompletion.as_deref(),
                             )),
                             wf_status,
                         )
@@ -359,11 +380,7 @@ impl WorkflowEngine {
                             continue;
                         }
                         "DECISION" | "SWITCH" => {
-                            let selected = task
-                                .output_data
-                                .get("selectedBranch")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
+                            let selected = selected_case(&task.output_data);
                             let branch = task_def
                                 .decision_cases
                                 .get(selected)
@@ -393,7 +410,12 @@ impl WorkflowEngine {
                                 .check_join_prerequisites(workflow_id, &effective_task_def)
                                 .await?
                             {
-                                self.complete_task_by_id(workflow_id, &task.task_id).await?;
+                                self.complete_join(
+                                    workflow_id,
+                                    &task.task_id,
+                                    &effective_task_def.join_on,
+                                )
+                                .await?;
                                 continue;
                             }
                         }
@@ -425,6 +447,7 @@ impl WorkflowEngine {
                                             self.complete_sub_workflow_task(
                                                 workflow_id,
                                                 &task.task_id,
+                                                sub_id,
                                                 &sub_wf.output,
                                             )
                                             .await?;
@@ -440,12 +463,13 @@ impl WorkflowEngine {
                                                 task_id = %task.task_id,
                                                 "Sub-workflow ended with non-success status, failing parent task and workflow"
                                             );
-                                            self.fail_task(
-                                                workflow_id,
-                                                &task.task_id,
-                                                "Sub-workflow ended with non-success status",
-                                            )
-                                            .await?;
+                                            let reason = self
+                                                .fail_sub_workflow_task(
+                                                    workflow_id,
+                                                    &task.task_id,
+                                                    sub_id,
+                                                )
+                                                .await?;
                                             if self
                                                 .settle_optional_failure(workflow_id, &task.task_id)
                                                 .await?
@@ -458,9 +482,10 @@ impl WorkflowEngine {
                                             };
                                             self.fail_workflow(
                                                 workflow_id,
-                                                Some(&format!(
-                                                    "Sub-workflow {} ended with status {:?}",
-                                                    sub_id, sub_wf.status
+                                                Some(&task_failure(
+                                                    &task.task_id,
+                                                    wf_status,
+                                                    Some(&reason),
                                                 )),
                                                 wf_status,
                                             )
@@ -489,7 +514,8 @@ impl WorkflowEngine {
                     self.schedule_tasks(workflow_id, &def_tasks[idx..], input, seq)
                         .await?;
 
-                    return Ok(if may_finish_at_once(task_def) {
+                    let ended_early = self.take_ended_early(workflow_id);
+                    return Ok(if ended_early || may_finish_at_once(task_def) {
                         Progress::Changed
                     } else {
                         Progress::Waiting
@@ -506,22 +532,84 @@ impl WorkflowEngine {
         &self,
         workflow_id: &str,
         task_id: &str,
+        child_id: &str,
         output: &Value,
     ) -> Result<(), EngineError> {
         let now = Utc::now();
         let db = self.shards.shard_for(workflow_id);
         sqlx::query(
-            "UPDATE task SET status = 'COMPLETED', output_data = $2, end_time = $3, update_time = $3 WHERE task_id = $1",
+            "UPDATE task SET status = 'COMPLETED', end_time = $3, update_time = $3, \
+                 output_data = CASE WHEN jsonb_typeof($2) = 'object' THEN $2 ELSE jsonb_build_object('result', $2) END \
+                     || jsonb_build_object('subWorkflowId', $4::text) \
+             WHERE task_id = $1 AND status = 'IN_PROGRESS'",
         )
         .bind(task_id)
         .bind(output)
         .bind(now)
+        .bind(child_id)
         .execute(db)
         .await
         .map_err(|e| {
             tracing::error!(workflow_id = %workflow_id, task_id = %task_id, error = %e, "Failed to complete sub-workflow task");
             EngineError::Database(e.to_string())
         })?;
+        Ok(())
+    }
+
+    /// Mark a SUB_WORKFLOW task as FAILED because its child did not complete.
+    /// Returns the reason it now has.
+    async fn fail_sub_workflow_task(
+        &self,
+        workflow_id: &str,
+        task_id: &str,
+        child_id: &str,
+    ) -> Result<String, EngineError> {
+        let db_err = |e: sqlx::Error| {
+            tracing::error!(workflow_id = %workflow_id, child_id = %child_id, error = %e, "DB error while failing a sub-workflow task");
+            EngineError::Database(e.to_string())
+        };
+        let (name, version, reason, output): (String, i32, Option<String>, Option<Value>) =
+            sqlx::query_as(
+                "SELECT workflow_name, workflow_version, reason_for_incompletion, output FROM workflow WHERE workflow_id = $1",
+            )
+            .bind(child_id)
+            .fetch_one(self.shards.shard_for(child_id))
+            .await
+            .map_err(db_err)?;
+        let reason = format!(
+            "Sub workflow {name}.{version}/{child_id} failure reason: {}",
+            reason.as_deref().unwrap_or("null")
+        );
+        sqlx::query(
+            "UPDATE task SET output_data = CASE WHEN jsonb_typeof($2) = 'object' THEN $2 ELSE '{}'::jsonb END \
+                 || jsonb_build_object('subWorkflowId', $3::text) WHERE task_id = $1",
+        )
+        .bind(task_id)
+        .bind(output.unwrap_or(Value::Null))
+        .bind(child_id)
+        .execute(self.shards.shard_for(workflow_id))
+        .await
+        .map_err(db_err)?;
+        self.fail_task(workflow_id, task_id, &reason).await?;
+        Ok(reason)
+    }
+
+    /// Store the output of a workflow that ended without completing.
+    pub(crate) async fn store_output(&self, workflow_id: &str) -> Result<(), EngineError> {
+        let workflow = self.load_workflow(workflow_id).await?;
+        let Some(def) = &workflow.workflow_definition else {
+            return Ok(());
+        };
+        let output = self.workflow_output(&workflow, def).await?;
+        sqlx::query("UPDATE workflow SET output = $2 WHERE workflow_id = $1")
+            .bind(workflow_id)
+            .bind(&output)
+            .execute(self.shards.shard_for(workflow_id))
+            .await
+            .map_err(|e| {
+                tracing::error!(workflow_id = %workflow_id, error = %e, "DB error while storing the output of an ended workflow");
+                EngineError::Database(e.to_string())
+            })?;
         Ok(())
     }
 
@@ -597,7 +685,12 @@ impl WorkflowEngine {
             let mut last_err: Option<EngineError> = None;
             for attempt in 0..3u32 {
                 match self
-                    .complete_sub_workflow_task(&parent_wf_id, &parent_task_id, child_output)
+                    .complete_sub_workflow_task(
+                        &parent_wf_id,
+                        &parent_task_id,
+                        child_workflow_id,
+                        child_output,
+                    )
                     .await
                 {
                     Ok(()) => {
@@ -621,11 +714,25 @@ impl WorkflowEngine {
         Ok(())
     }
 
+    /// End a running workflow with `terminal_status`. Its output is computed as
+    /// for a completed one.
     pub(crate) async fn fail_workflow(
         &self,
         workflow_id: &str,
         reason: Option<&str>,
         terminal_status: &str,
+    ) -> Result<(), EngineError> {
+        self.end_workflow(workflow_id, reason, terminal_status, None)
+            .await
+    }
+
+    /// Like [`Self::fail_workflow`], with a given `output`.
+    pub(crate) async fn end_workflow(
+        &self,
+        workflow_id: &str,
+        reason: Option<&str>,
+        terminal_status: &str,
+        output: Option<&Value>,
     ) -> Result<(), EngineError> {
         tracing::error!(
             workflow_id = %workflow_id,
@@ -679,17 +786,19 @@ impl WorkflowEngine {
         // Only allow known terminal statuses to prevent SQL injection
         let safe_status = match terminal_status {
             "TIMED_OUT" => "TIMED_OUT",
+            "TERMINATED" => "TERMINATED",
             _ => "FAILED",
         };
         let db = self.shards.shard_for(workflow_id);
         let now = Utc::now();
 
         sqlx::query(
-            sqlx::AssertSqlSafe(format!("UPDATE workflow SET status = '{safe_status}', end_time = $2, update_time = $2, reason_for_incompletion = $3 WHERE workflow_id = $1 AND status = 'RUNNING'")),
+            sqlx::AssertSqlSafe(format!("UPDATE workflow SET status = '{safe_status}', end_time = $2, update_time = $2, reason_for_incompletion = $3, output = COALESCE($4, output) WHERE workflow_id = $1 AND status = 'RUNNING'")),
         )
         .bind(workflow_id)
         .bind(now)
         .bind(reason)
+        .bind(output)
         .execute(db)
         .await
         .map_err(|e| {
@@ -699,17 +808,11 @@ impl WorkflowEngine {
 
         crate::metrics::record_workflow_failed();
 
-        sqlx::query(
-            "UPDATE task SET status = 'CANCELED', end_time = $2, update_time = $2 WHERE workflow_instance_id = $1 AND status IN ('SCHEDULED', 'IN_PROGRESS')",
-        )
-        .bind(workflow_id)
-        .bind(now)
-        .execute(db)
-        .await
-        .map_err(|e| {
-            tracing::error!(workflow_id = %workflow_id, error = %e, "DB error while canceling active tasks on workflow failure");
-            EngineError::Database(e.to_string())
-        })?;
+        self.cancel_open_tasks(workflow_id, reason).await?;
+        if output.is_none() {
+            self.store_output(workflow_id).await?;
+        }
+        self.publish_agent_events(workflow_id).await;
 
         // If this is a child of a SUB_WORKFLOW, propagate failure to parent
         let parent_info: Option<(Option<String>, Option<String>)> = sqlx::query_as(
@@ -730,19 +833,17 @@ impl WorkflowEngine {
                 parent_task_id = %parent_task_id,
                 "Propagating failure from child sub-workflow to parent"
             );
-            self.fail_task(
-                &parent_wf_id,
-                &parent_task_id,
-                reason.unwrap_or("Sub-workflow failed"),
-            )
-            .await?;
+            let reason = self
+                .fail_sub_workflow_task(&parent_wf_id, &parent_task_id, workflow_id)
+                .await?;
             if self
                 .settle_optional_failure(&parent_wf_id, &parent_task_id)
                 .await?
             {
                 Box::pin(self.advance_workflow(&parent_wf_id)).await?;
             } else {
-                Box::pin(self.fail_workflow(&parent_wf_id, reason, terminal_status)).await?;
+                let reason = task_failure(&parent_task_id, terminal_status, Some(&reason));
+                Box::pin(self.fail_workflow(&parent_wf_id, Some(&reason), terminal_status)).await?;
             }
         }
 
@@ -920,7 +1021,7 @@ fn effective_join_task_def(def: &WorkflowTask, task: &TaskResult) -> WorkflowTas
     effective
 }
 
-fn runtime_join_on_refs(input: &Value) -> Option<Vec<String>> {
+pub(crate) fn runtime_join_on_refs(input: &Value) -> Option<Vec<String>> {
     let refs: Vec<String> = input
         .get("joinOn")
         .or_else(|| input.get("__dynamicJoinOn"))

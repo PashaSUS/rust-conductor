@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::WorkflowEngine;
 use super::advanced::collect_all_tasks;
+use super::agent::task;
 use super::error::EngineError;
 use super::expression::strip_iteration;
 use super::rows::TaskRow;
@@ -26,6 +27,7 @@ struct DueRetry {
     workflow_instance_id: String,
     task_type: String,
     task_def_name: String,
+    reference_task_name: String,
     domain: Option<String>,
     input_data: Value,
 }
@@ -60,14 +62,17 @@ impl WorkflowEngine {
             return Ok(true);
         }
         if !matches!(task.status, TaskStatus::Failed | TaskStatus::TimedOut)
-            || !is_retriable_type(&task.task_type)
+            || !is_queued_type(&task.task_type)
         {
             return Ok(false);
         }
 
         let task_def = match self.get_task_def(&task.task_def_name).await {
             Ok(def) => def,
-            Err(EngineError::NotFound(_)) => return Ok(false),
+            Err(EngineError::NotFound(_)) => match task::default_task_def(&task.task_type) {
+                Some(def) => def,
+                None => return Ok(false),
+            },
             Err(e) => return Err(e),
         };
         let count_override = self
@@ -173,7 +178,7 @@ impl WorkflowEngine {
         }
         sqlx::query(
             "UPDATE task SET status = 'COMPLETED_WITH_ERRORS', update_time = NOW() \
-             WHERE task_id = $1 AND NOT retried AND status IN ('FAILED', 'FAILED_WITH_TERMINAL_ERROR', 'TIMED_OUT')",
+             WHERE task_id = $1 AND NOT retried AND status IN ('FAILED', 'FAILED_WITH_TERMINAL_ERROR', 'TIMED_OUT', 'CANCELED')",
         )
         .bind(task_id)
         .execute(db)
@@ -200,15 +205,17 @@ impl WorkflowEngine {
         }
         let workflow_status = match status {
             TaskStatus::TimedOut => "TIMED_OUT",
+            TaskStatus::Canceled => "TERMINATED",
             _ => "FAILED",
         };
-        self.fail_workflow(workflow_id, reason, workflow_status)
+        let reason = super::advance::task_failure(task_id, workflow_status, reason);
+        self.fail_workflow(workflow_id, Some(&reason), workflow_status)
             .await
     }
 
-    /// The task as written in the definition this workflow runs. `None` for tasks
-    /// created at runtime, such as those of a dynamic fork.
-    async fn defined_task(
+    /// The task as written in the definition this workflow runs, or as a dynamic
+    /// fork was given it. `None` for other tasks created at runtime.
+    pub(crate) async fn defined_task(
         &self,
         workflow_id: &str,
         reference_name: &str,
@@ -220,9 +227,25 @@ impl WorkflowEngine {
                 .await
                 .map_err(|e| EngineError::Database(e.to_string()))?
                 .flatten();
-        Ok(def
+        let defined = def
             .and_then(|def| serde_json::from_value::<WorkflowDef>(def).ok())
-            .and_then(|def| find_task(&def.tasks, reference_name).cloned()))
+            .and_then(|def| find_task(&def.tasks, reference_name).cloned());
+        if defined.is_some() {
+            return Ok(defined);
+        }
+        let forked: Vec<Value> = sqlx::query_scalar(
+            "SELECT input_data->'forkedTaskDefs' FROM task \
+             WHERE workflow_instance_id = $1 AND task_type = 'FORK' AND input_data ? 'forkedTaskDefs' \
+             ORDER BY seq DESC",
+        )
+        .bind(workflow_id)
+        .fetch_all(self.shards.shard_for(workflow_id))
+        .await
+        .map_err(|e| EngineError::Database(e.to_string()))?;
+        Ok(forked
+            .into_iter()
+            .filter_map(|tasks| serde_json::from_value::<Vec<WorkflowTask>>(tasks).ok())
+            .find_map(|tasks| find_task(&tasks, reference_name).cloned()))
     }
 
     /// Retry a task the sweeper timed out, or let the workflow act on the failure.
@@ -242,7 +265,7 @@ impl WorkflowEngine {
     pub(crate) async fn dispatch_due_retries(&self) -> Result<(), EngineError> {
         for shard in self.shards.all_shards() {
             loop {
-                let due = sqlx::query_as::<_, DueRetry>(
+                let due = sqlx::query_as::<_, DueRetry>(concat!(
                     "WITH due AS MATERIALIZED ( \
                          SELECT t.task_id FROM task t \
                          JOIN workflow w ON w.workflow_id = t.workflow_instance_id \
@@ -251,11 +274,15 @@ impl WorkflowEngine {
                          FOR UPDATE OF t SKIP LOCKED \
                      ) \
                      UPDATE task SET enqueue_at = NULL, scheduled_time = NOW(), update_time = NOW(), \
-                         status = CASE WHEN task_type = 'HTTP' THEN 'IN_PROGRESS' ELSE 'SCHEDULED' END, \
-                         start_time = CASE WHEN task_type = 'HTTP' THEN NOW() END \
+                         status = CASE WHEN task_type = 'HTTP' OR task_type IN ",
+                    task::agent_task_types!(),
+                    " THEN 'IN_PROGRESS' ELSE 'SCHEDULED' END, \
+                         start_time = CASE WHEN task_type = 'HTTP' OR task_type IN ",
+                    task::agent_task_types!(),
+                    " THEN NOW() END \
                      FROM due WHERE task.task_id = due.task_id \
-                     RETURNING task.task_id, workflow_instance_id, task_type, task_def_name, domain, input_data",
-                )
+                     RETURNING task.task_id, workflow_instance_id, task_type, task_def_name, reference_task_name, domain, input_data",
+                ))
                 .bind(DISPATCH_BATCH)
                 .fetch_all(shard)
                 .await
@@ -266,6 +293,16 @@ impl WorkflowEngine {
                     if retry.task_type == "HTTP" {
                         let engine = self.clone();
                         tokio::spawn(async move { engine.run_http_retry(retry).await });
+                    } else if task::is_agent_task(&retry.task_type) {
+                        self.resume_agent_run(task::Run {
+                            workflow_id: retry.workflow_instance_id,
+                            task_id: retry.task_id,
+                            task_type: retry.task_type,
+                            reference: retry.reference_task_name,
+                            input: retry.input_data,
+                            output: Value::Object(Default::default()),
+                            metadata: Value::Null,
+                        });
                     } else if let Err(e) = self.enqueue_retry(&retry).await {
                         // Not lost: the sweeper re-queues SCHEDULED tasks after 30s.
                         tracing::error!(task_id = %retry.task_id, error = %e, "Failed to queue task retry");
@@ -275,6 +312,33 @@ impl WorkflowEngine {
                     break;
                 }
             }
+            self.end_due_waits(shard).await?;
+            self.look_at_waiting_agents(shard).await?;
+        }
+        Ok(())
+    }
+
+    /// Complete the WAIT tasks whose time has come. Those of a paused workflow
+    /// wait for it to resume.
+    async fn end_due_waits(
+        &self,
+        shard: &crate::store::postgres::DbPool,
+    ) -> Result<(), EngineError> {
+        let ended: Vec<String> = sqlx::query_scalar(
+            "UPDATE task SET status = 'COMPLETED', enqueue_at = NULL, end_time = NOW(), update_time = NOW() \
+             FROM workflow w \
+             WHERE enqueue_at <= NOW() AND task.status = 'IN_PROGRESS' AND task_type = 'WAIT' \
+               AND w.workflow_id = workflow_instance_id AND w.status = 'RUNNING' \
+             RETURNING workflow_instance_id",
+        )
+        .fetch_all(shard)
+        .await
+        .map_err(|e| EngineError::Database(e.to_string()))?;
+        for workflow_id in ended {
+            // Not lost: the sweeper advances workflows without open tasks.
+            if let Err(e) = self.advance_workflow(&workflow_id).await {
+                tracing::error!(workflow_id = %workflow_id, error = %e, "Could not advance a workflow after WAIT");
+            }
         }
         Ok(())
     }
@@ -283,8 +347,7 @@ impl WorkflowEngine {
         self.set_task_routing(&retry.task_id, &retry.workflow_instance_id)
             .await?;
         let queue = super::queue_name_for(&retry.task_def_name, retry.domain.as_deref());
-        self.queue
-            .enqueue(&queue, &retry.task_id)
+        self.enqueue_task(&queue, &retry.task_id)
             .await
             .map_err(EngineError::Redis)
     }
@@ -316,7 +379,7 @@ impl WorkflowEngine {
 }
 
 /// Worker and HTTP tasks. The engine's own control-flow tasks are not retried.
-fn is_retriable_type(task_type: &str) -> bool {
+pub(crate) fn is_queued_type(task_type: &str) -> bool {
     !matches!(
         task_type,
         "FORK"
@@ -329,6 +392,10 @@ fn is_retriable_type(task_type: &str) -> bool {
             | "TERMINATE"
             | "SET_VARIABLE"
             | "WAIT"
+            | "HUMAN"
+            | "NOOP"
+            | "START_WORKFLOW"
+            | "JSON_JQ_TRANSFORM"
             | "LAMBDA"
             | "INLINE"
             | "EVENT"
@@ -342,7 +409,10 @@ fn is_retriable_type(task_type: &str) -> bool {
 
 /// Find a task by reference name anywhere in a workflow definition. DO_WHILE
 /// body tasks run as `<ref>__<iteration>`.
-fn find_task<'a>(tasks: &'a [WorkflowTask], reference_name: &str) -> Option<&'a WorkflowTask> {
+pub(crate) fn find_task<'a>(
+    tasks: &'a [WorkflowTask],
+    reference_name: &str,
+) -> Option<&'a WorkflowTask> {
     let all = collect_all_tasks(tasks);
     let find = |name: &str| all.iter().copied().find(|t| t.task_reference_name == name);
     // One suffix for each loop around the task
@@ -508,10 +578,10 @@ mod tests {
 
     #[test]
     fn only_worker_and_http_tasks_are_retried() {
-        assert!(is_retriable_type("SIMPLE"));
-        assert!(is_retriable_type("HTTP"));
-        assert!(is_retriable_type("custom_type"));
-        assert!(!is_retriable_type("SUB_WORKFLOW"));
-        assert!(!is_retriable_type("WAIT"));
+        assert!(is_queued_type("SIMPLE"));
+        assert!(is_queued_type("HTTP"));
+        assert!(is_queued_type("custom_type"));
+        assert!(!is_queued_type("SUB_WORKFLOW"));
+        assert!(!is_queued_type("WAIT"));
     }
 }

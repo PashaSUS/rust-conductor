@@ -1,0 +1,1 @@
+(function() { return String(Math.floor(Math.random() * @@count@@)); })()

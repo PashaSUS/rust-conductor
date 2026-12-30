@@ -1,0 +1,1 @@
+(function() {  var allowed = @@allowed@@;  var last = String($.last_agent);  var candidates = allowed[last];  if (!candidates) candidates = Array.from(Array(@@count@@).keys());  var idx = $.iteration % candidates.length;  return String(candidates[idx]);})()

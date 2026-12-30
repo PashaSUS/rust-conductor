@@ -88,7 +88,7 @@ const checks = {
     await report(await poll("exhaust"), "FAILED", { reasonForIncompletion: "one" });
     await report(await poll("exhaust"), "FAILED", { reasonForIncompletion: "two" });
     const wf = await until(id, "FAILED");
-    assert.equal(wf.reasonForIncompletion, "two");
+    assert.match(wf.reasonForIncompletion, /^Task [0-9a-f-]{36} failed with status: FAILED and reason: 'two'$/);
     assert.deepEqual(attempts(wf, "exhaust"), [["FAILED", 0, true], ["FAILED", 1, false]]);
   },
   "a terminal error, no definition, or an override of 0 fails at once": async () => {
@@ -125,7 +125,7 @@ const checks = {
     await taskDef("slow", { retryCount: 1, retryDelaySeconds: 0 });
     const id = await start("slow", [task("slow")]);
     const late = await poll("slow");
-    await sql(`update task set start_time = now() - interval '11 minutes' where task_id = '${late.taskId}'`);
+    await sql(`update task set start_time = now() - interval '11 minutes', update_time = now() - interval '11 minutes' where task_id = '${late.taskId}'`);
     await sweep();
     await report(late, "COMPLETED", { outputData: { from: "late" } });
     const second = await poll("slow");
@@ -135,7 +135,7 @@ const checks = {
     const wf = await get(id);
     assert.equal(wf.status, "RUNNING");
     assert.deepEqual(attempts(wf, "slow"), [["TIMED_OUT", 0, true], ["IN_PROGRESS", 1, false]]);
-    await sql(`update task set start_time = now() - interval '11 minutes' where task_id = '${second.taskId}'`);
+    await sql(`update task set start_time = now() - interval '11 minutes', update_time = now() - interval '11 minutes' where task_id = '${second.taskId}'`);
     await sweep();
     await until(id, "TIMED_OUT");
   },
@@ -143,7 +143,7 @@ const checks = {
     await taskDef("strict", { retryCount: 5, retryDelaySeconds: 0, timeoutPolicy: "TIME_OUT_WF" });
     const id = await start("strict", [task("strict")]);
     const t = await poll("strict");
-    await sql(`update task set start_time = now() - interval '11 minutes' where task_id = '${t.taskId}'`);
+    await sql(`update task set start_time = now() - interval '11 minutes', update_time = now() - interval '11 minutes' where task_id = '${t.taskId}'`);
     await sweep();
     assert.equal((await until(id, "TIMED_OUT")).tasks.length, 1);
   },
@@ -253,7 +253,7 @@ const checks = {
   "an optional timeout does not stop the workflow": async () => {
     const id = await start("optslow", [task("optslow", { optional: true }), task("optnext")]);
     const t = await poll("optslow");
-    await sql(`update task set start_time = now() - interval '11 minutes' where task_id = '${t.taskId}'`);
+    await sql(`update task set start_time = now() - interval '11 minutes', update_time = now() - interval '11 minutes' where task_id = '${t.taskId}'`);
     await sweep();
     await report(await poll("optnext"), "COMPLETED");
     await until(id, "COMPLETED");
@@ -301,7 +301,7 @@ const checks = {
   "outputParameters shape the output, also as seen by a parent": async () => {
     const child = [
       task("one"),
-      { name: "s", taskReferenceName: "s", type: "SWITCH", caseValueParam: "kind", inputParameters: {},
+      { name: "s", taskReferenceName: "s", type: "SWITCH", caseValueParam: "kind", inputParameters: { kind: "${workflow.input.kind}" },
         decisionCases: { a: [task("two")], b: [task("never")] } },
     ];
     await http("POST", `${a}/api/metadata/workflow`, {
@@ -309,7 +309,7 @@ const checks = {
       outputParameters: { id: "${one.output.id}", in: "${workflow.input.kind}", none: "${never.output.x}", text: "id ${one.output.id}", wf: "${workflow.workflowId}" },
     });
     const id = await start("parent", [
-      { name: "sub", taskReferenceName: "sub", type: "SUB_WORKFLOW", subWorkflowParam: { name: n("child"), version: 1 } },
+      { name: "sub", taskReferenceName: "sub", type: "SUB_WORKFLOW", subWorkflowParam: { name: n("child"), version: 1 }, inputParameters: { kind: "${workflow.input.kind}" } },
     ], { input: { kind: "a" }, outputParameters: { childId: "${sub.output.id}" } });
     await report(await poll("one"), "COMPLETED", { outputData: { id: 9 } });
     const t = await poll("two");
@@ -317,7 +317,7 @@ const checks = {
     const parent = await until(id, "COMPLETED");
     const expected = { id: 9, in: "a", none: null, text: "id 9", wf: t.workflowInstanceId };
     assert.deepEqual((await get(t.workflowInstanceId)).output, expected);
-    assert.deepEqual(parent.tasks[0].outputData, expected);
+    assert.deepEqual(parent.tasks[0].outputData, { ...expected, subWorkflowId: t.workflowInstanceId });
     assert.deepEqual(parent.output, { childId: 9 });
   },
 };

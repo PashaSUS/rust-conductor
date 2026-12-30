@@ -5,6 +5,7 @@ use super::metadata::engine_err_to_status;
 use super::pb;
 use super::proto_conv;
 use crate::engine::WorkflowEngine;
+use crate::engine::search::WorkflowSearch;
 
 pub struct WorkflowServiceImpl {
     engine: Arc<WorkflowEngine>,
@@ -100,7 +101,7 @@ impl pb::workflow_service_server::WorkflowService for WorkflowServiceImpl {
         request: Request<pb::WorkflowIdRequest>,
     ) -> Result<Response<pb::Empty>, Status> {
         self.engine
-            .restart_workflow(&request.into_inner().workflow_id)
+            .restart_workflow(&request.into_inner().workflow_id, false)
             .await
             .map_err(engine_err_to_status)?;
         Ok(Response::new(pb::Empty {}))
@@ -111,7 +112,7 @@ impl pb::workflow_service_server::WorkflowService for WorkflowServiceImpl {
         request: Request<pb::WorkflowIdRequest>,
     ) -> Result<Response<pb::Empty>, Status> {
         self.engine
-            .retry_workflow(&request.into_inner().workflow_id)
+            .retry_workflow(&request.into_inner().workflow_id, false)
             .await
             .map_err(engine_err_to_status)?;
         Ok(Response::new(pb::Empty {}))
@@ -176,15 +177,14 @@ impl pb::workflow_service_server::WorkflowService for WorkflowServiceImpl {
         let req = request.into_inner();
         let result = self
             .engine
-            .search_workflows(
-                opt(&req.status),
-                opt(&req.workflow_type),
-                opt(&req.free_text),
-                None,
-                req.start,
-                req.size,
-                None,
-            )
+            .search_workflows(WorkflowSearch {
+                status: opt(&req.status),
+                name: opt(&req.workflow_type),
+                free_text: opt(&req.free_text),
+                start: req.start,
+                size: req.size,
+                ..Default::default()
+            })
             .await
             .map_err(engine_err_to_status)?;
         Ok(Response::new(pb::WorkflowSearchResponse {

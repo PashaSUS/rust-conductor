@@ -2,6 +2,8 @@ use actix_web::{HttpResponse, web};
 use serde_json::Value;
 
 use crate::engine::WorkflowEngine;
+use crate::engine::search::TaskSearch;
+use crate::engine::signals::ReturnStrategy;
 use crate::models::{SearchResult, TaskDef, TaskSummary, TaskUpdateRequest};
 
 pub fn configure(cfg: &mut web::ServiceConfig) {
@@ -27,8 +29,26 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             )
             .route("/register/{taskType}", web::post().to(register_task_type))
             .route(
+                "/external-storage-location",
+                web::get().to(super::external::storage_location),
+            )
+            .route(
+                "/externalstoragelocation",
+                web::get().to(super::external::storage_location),
+            )
+            // Before the route for any reference name and status
+            .route("/{workflowId}/{status}/signal", web::post().to(signal))
+            .route(
+                "/{workflowId}/{status}/signal/sync",
+                web::post().to(signal_and_wait),
+            )
+            .route(
                 "/{workflowId}/{taskRefName}/{status}",
                 web::post().to(update_task_by_ref_name),
+            )
+            .route(
+                "/{workflowId}/{taskRefName}/{status}/sync",
+                web::post().to(update_task_and_get_workflow),
             )
             .route("/{taskId}", web::get().to(get_task))
             .route("/{taskId}/ack", web::post().to(ack_task))
@@ -79,6 +99,7 @@ async fn update_task(
     engine: web::Data<WorkflowEngine>,
     body: web::Json<TaskUpdateRequest>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
+    crate::engine::check_task_update(&body)?;
     let id = engine.update_task(&body).await?;
     Ok(super::plain_text(id))
 }
@@ -88,6 +109,7 @@ async fn update_task_and_poll(
     engine: web::Data<WorkflowEngine>,
     body: web::Json<TaskUpdateRequest>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
+    crate::engine::check_task_update(&body)?;
     match engine.update_task_and_poll(&body).await? {
         Some(task) => Ok(HttpResponse::Ok().json(task)),
         None => Ok(HttpResponse::NoContent().finish()),
@@ -118,6 +140,9 @@ async fn get_task_logs(
     path: web::Path<String>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
     let logs = engine.get_task_logs(&path.into_inner()).await?;
+    if logs.is_empty() {
+        return Ok(HttpResponse::NoContent().finish());
+    }
     Ok(HttpResponse::Ok().json(logs))
 }
 
@@ -165,15 +190,16 @@ async fn run_search(
     query: &TaskSearchQuery,
 ) -> Result<SearchResult<TaskSummary>, crate::engine::EngineError> {
     engine
-        .search_tasks(
-            query.workflow_id.as_deref(),
-            query.task_type.as_deref(),
-            query.status.as_deref(),
-            query.free_text.as_deref(),
-            query.query.as_deref(),
-            query.start.unwrap_or(0),
-            query.size.unwrap_or(100),
-        )
+        .search_tasks(TaskSearch {
+            workflow_id: query.workflow_id.as_deref(),
+            task_type: query.task_type.as_deref(),
+            status: query.status.as_deref(),
+            free_text: query.free_text.as_deref(),
+            query: query.query.as_deref(),
+            start: query.start.unwrap_or(0),
+            size: query.size.unwrap_or(100),
+            sort: query.sort.as_deref(),
+        })
         .await
 }
 
@@ -259,19 +285,108 @@ struct TaskSearchQuery {
     query: Option<String>,
     start: Option<i64>,
     size: Option<i64>,
+    sort: Option<String>,
 }
 
 async fn update_task_by_ref_name(
     engine: web::Data<WorkflowEngine>,
     path: web::Path<(String, String, String)>,
+    query: web::Query<WorkerQuery>,
     body: web::Json<Value>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
     let (workflow_id, task_ref_name, status) = path.into_inner();
-    let output = body.into_inner();
     let task_id = engine
-        .update_task_by_ref_name(&workflow_id, &task_ref_name, &status, &output)
+        .update_task_by_ref_name(
+            &workflow_id,
+            &task_ref_name,
+            &status,
+            &body,
+            query.worker_id.as_deref(),
+        )
         .await?;
-    Ok(super::plain_text(task_id))
+    Ok(match task_id {
+        Some(task_id) => super::plain_text(task_id),
+        None => HttpResponse::Ok().finish(),
+    })
+}
+
+/// Like the update by reference name, but returns the workflow.
+async fn update_task_and_get_workflow(
+    engine: web::Data<WorkflowEngine>,
+    path: web::Path<(String, String, String)>,
+    query: web::Query<WorkerQuery>,
+    body: web::Json<Value>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    let (workflow_id, task_ref_name, status) = path.into_inner();
+    let updated = engine
+        .update_task_by_ref_name(
+            &workflow_id,
+            &task_ref_name,
+            &status,
+            &body,
+            query.worker_id.as_deref(),
+        )
+        .await?;
+    if updated.is_none() {
+        return Err(crate::engine::EngineError::NotFound(format!(
+            "Found no running task {task_ref_name} of workflow {workflow_id} to update"
+        )));
+    }
+    Ok(HttpResponse::Ok().json(engine.get_workflow(&workflow_id).await?))
+}
+
+/// Finish the task a workflow is blocked on, if there is one.
+async fn signal(
+    engine: web::Data<WorkflowEngine>,
+    path: web::Path<(String, String)>,
+    body: Option<web::Json<Value>>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    let (workflow_id, status) = path.into_inner();
+    engine
+        .signal_workflow(&workflow_id, &status, &output_of(body))
+        .await?;
+    Ok(HttpResponse::Ok().finish())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SignalQuery {
+    #[serde(default)]
+    return_strategy: ReturnStrategy,
+    timeout_millis: Option<u64>,
+}
+
+/// Like `signal`, then wait for the workflow to end or to block again.
+async fn signal_and_wait(
+    engine: web::Data<WorkflowEngine>,
+    path: web::Path<(String, String)>,
+    query: web::Query<SignalQuery>,
+    body: Option<web::Json<Value>>,
+) -> Result<HttpResponse, crate::engine::EngineError> {
+    let (workflow_id, status) = path.into_inner();
+    let timeout = std::time::Duration::from_millis(query.timeout_millis.unwrap_or(5000));
+    let answer = engine
+        .signal_workflow_and_wait(
+            &workflow_id,
+            &status,
+            &output_of(body),
+            query.return_strategy,
+            timeout,
+        )
+        .await?;
+    Ok(HttpResponse::Ok().json(answer))
+}
+
+fn output_of(body: Option<web::Json<Value>>) -> Value {
+    body.map(web::Json::into_inner)
+        .filter(|output| !output.is_null())
+        .unwrap_or_else(|| Value::Object(Default::default()))
+}
+
+#[derive(serde::Deserialize)]
+struct WorkerQuery {
+    #[serde(rename = "workerid", alias = "workerId")]
+    worker_id: Option<String>,
 }
 
 async fn in_progress_tasks(
@@ -389,6 +504,7 @@ async fn register_task_type(
             enforce_schema: false,
             retry_on_errors: vec![],
             env_vars: None,
+            runtime_metadata: vec![],
         },
     };
     let result = engine.register_task_def(&def).await?;

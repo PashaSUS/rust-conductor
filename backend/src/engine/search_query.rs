@@ -11,30 +11,113 @@ pub(crate) fn workflow_conditions(query: Option<&str>) -> Result<String, EngineE
 
 /// Conditions on the `task` table, each starting with ` AND `.
 pub(crate) fn task_conditions(query: Option<&str>) -> Result<String, EngineError> {
-    conditions(query, |field| {
-        Some(match field {
-            "taskId" => "task_id",
-            "taskType" => "task_type",
-            "taskDefName" => "task_def_name",
-            "referenceTaskName" => "reference_task_name",
-            "workflowId" => "workflow_instance_id",
-            "status" => "status",
-            "scheduledTime" => "scheduled_time",
-            "startTime" => "start_time",
-            "endTime" => "end_time",
-            "updateTime" => "update_time",
-            "workflowType" => {
-                "(SELECT w.workflow_name FROM workflow w WHERE w.workflow_id = workflow_instance_id)"
-            }
-            _ => return None,
-        })
+    conditions(query, task_column)
+}
+
+/// The type clients see: that of a worker task is its name.
+pub(crate) const VISIBLE_TYPE: &str =
+    "(CASE WHEN task_type = 'SIMPLE' THEN task_def_name ELSE task_type END)";
+
+fn task_column(field: &str) -> Option<&'static str> {
+    Some(match field {
+        "taskId" => "task_id",
+        "taskType" => VISIBLE_TYPE,
+        "taskDefName" => "task_def_name",
+        "referenceTaskName" => "reference_task_name",
+        "workflowId" => "workflow_instance_id",
+        "status" => "status",
+        "scheduledTime" => "scheduled_time",
+        "startTime" => "start_time",
+        "endTime" => "end_time",
+        "updateTime" => "update_time",
+        "workflowType" => {
+            "(SELECT w.workflow_name FROM workflow w WHERE w.workflow_id = workflow_instance_id)"
+        }
+        _ => return None,
     })
+}
+
+/// Conditions on the `schedule_execution` table, each starting with ` AND `.
+pub(crate) fn execution_conditions(query: Option<&str>) -> Result<String, EngineError> {
+    conditions(query, execution_column)
+}
+
+fn execution_column(field: &str) -> Option<&'static str> {
+    Some(match field {
+        "executionId" => "execution_id",
+        "scheduleName" => "schedule_name",
+        "workflowName" | "workflowType" => "workflow_name",
+        "workflowId" => "workflow_id",
+        "state" | "status" => "state",
+        "scheduledTime" => "scheduled_time",
+        "executionTime" | "startTime" => "execution_time",
+        _ => return None,
+    })
+}
+
+/// Conductor's `sort`: a field, then `:ASC` or `:DESC`. Returns the field and
+/// whether the order is descending.
+pub(crate) fn sort_field(sort: Option<&str>) -> Option<(&str, bool)> {
+    let sort = sort?.split(',').next()?.trim();
+    let (field, order) = sort.split_once(':').unwrap_or((sort, "ASC"));
+    (!field.is_empty()).then(|| (field, order.trim().eq_ignore_ascii_case("DESC")))
+}
+
+/// What to sort by, as SQL.
+pub(crate) struct Order {
+    pub column: String,
+    pub descending: bool,
+}
+
+/// The newest come first unless `sort` says otherwise.
+fn order_by(
+    sort: Option<&str>,
+    newest: &str,
+    column: impl Fn(&str) -> Option<&'static str>,
+) -> Result<Order, EngineError> {
+    let Some((field, descending)) = sort_field(sort) else {
+        return Ok(Order {
+            column: newest.to_string(),
+            descending: true,
+        });
+    };
+    let column = match field {
+        "version" => "workflow_version".to_string(),
+        "priority" => "priority".to_string(),
+        _ => {
+            let column = column(field)
+                .ok_or_else(|| EngineError::InvalidInput(format!("Cannot sort by {field}")))?;
+            if field.ends_with("Time") {
+                column.to_string()
+            } else {
+                // Sorted alike on every shard, and when their rows are merged
+                format!("({column}) COLLATE \"C\"")
+            }
+        }
+    };
+    Ok(Order { column, descending })
+}
+
+pub(crate) fn execution_order(sort: Option<&str>) -> Result<Order, EngineError> {
+    order_by(sort, "execution_time", execution_column)
+}
+
+pub(crate) fn workflow_order(sort: Option<&str>) -> Result<Order, EngineError> {
+    order_by(sort, "start_time", workflow_column)
+}
+
+pub(crate) fn task_order(sort: Option<&str>) -> Result<Order, EngineError> {
+    order_by(sort, "scheduled_time", task_column)
 }
 
 /// Free text to search for. Conductor clients send `*` for "anything".
 pub(crate) fn free_text(text: Option<&str>) -> Option<&str> {
     text.map(str::trim).filter(|t| !t.is_empty() && *t != "*")
 }
+
+/// Whether a workflow is an agent, or what its definition says it is.
+pub(crate) const CLASSIFIER: &str = "COALESCE(NULLIF(TRIM(workflow_def->'metadata'->>'classifier'), ''), \
+     CASE WHEN workflow_def->'metadata' ?| ARRAY['agent_sdk', 'agentDef'] THEN 'agent' ELSE 'workflow' END)";
 
 fn workflow_column(field: &str) -> Option<&'static str> {
     Some(match field {
@@ -47,6 +130,7 @@ fn workflow_column(field: &str) -> Option<&'static str> {
         "endTime" => "end_time",
         "updateTime" => "update_time",
         "parentWorkflowId" => "COALESCE(parent_workflow_id, '')",
+        "classifier" => CLASSIFIER,
         _ => return None,
     })
 }

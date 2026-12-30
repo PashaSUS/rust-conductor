@@ -1,0 +1,1 @@
+(function() { var r = $.response; r = (r == null || r === undefined) ? '' : (typeof r === 'object' ? JSON.stringify(r) : String(r)); return $.prev + '\n\n[@@agent@@]: ' + r; })()

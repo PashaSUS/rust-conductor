@@ -1,0 +1,1 @@
+(function() {  return {result: '[Output validation failed: '  + $.guardrail_message  + '. Please revise your response.]'};})()

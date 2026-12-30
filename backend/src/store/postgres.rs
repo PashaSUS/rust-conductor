@@ -88,6 +88,36 @@ pub async fn run_migrations(pool: &DbPool) {
 }
 
 pub async fn run_migrations_for_shard(pool: &DbPool, shard_label: &str) {
+    // The DDL can deadlock with a replica that is already serving requests.
+    // Postgres then cancels it, and nothing has changed.
+    const MAX_ATTEMPTS: u32 = 10;
+    for attempt in 1.. {
+        match try_migrations(pool, shard_label).await {
+            Ok(()) => return,
+            Err(e) if attempt < MAX_ATTEMPTS && is_deadlock(&e) => {
+                tracing::warn!(
+                    shard = shard_label,
+                    attempt,
+                    "Migration deadlocked, trying again"
+                );
+                tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt))).await;
+            }
+            Err(e) => {
+                crate::metrics::record_migration_failure(shard_label);
+                panic!("Failed to run database migration: {e}");
+            }
+        }
+    }
+}
+
+fn is_deadlock(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(|e| e.code())
+        .is_some_and(|code| code == "40P01")
+}
+
+async fn try_migrations(pool: &DbPool, shard_label: &str) -> Result<(), sqlx::Error> {
     let started = std::time::Instant::now();
     let lock_wait_started = std::time::Instant::now();
     let mut lock_wait_secs: f64 = 0.0;
@@ -227,9 +257,10 @@ pub async fn run_migrations_for_shard(pool: &DbPool, shard_label: &str) {
         "ALTER TABLE workflow ADD COLUMN IF NOT EXISTS parent_workflow_id TEXT",
         "ALTER TABLE workflow ADD COLUMN IF NOT EXISTS parent_workflow_task_id TEXT",
         // Prevent duplicate tasks per workflow by reference name (only for active tasks)
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_task_unique_ref \
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_task_unique_attempt \
          ON task (workflow_instance_id, reference_task_name) \
-         WHERE status NOT IN ('FAILED', 'TIMED_OUT', 'CANCELED')",
+         WHERE status NOT IN ('FAILED', 'FAILED_WITH_TERMINAL_ERROR', 'TIMED_OUT', 'CANCELED')",
+        "DROP INDEX IF EXISTS idx_task_unique_ref",
         // Sweeper: find stale IN_PROGRESS worker tasks efficiently
         "CREATE INDEX IF NOT EXISTS idx_task_status_start \
          ON task (status, start_time) WHERE status IN ('IN_PROGRESS', 'SCHEDULED')",
@@ -265,6 +296,50 @@ pub async fn run_migrations_for_shard(pool: &DbPool, shard_label: &str) {
         "ALTER TABLE scheduled_workflow ADD COLUMN IF NOT EXISTS run_at TIMESTAMPTZ",
         "ALTER TABLE scheduled_workflow ADD COLUMN IF NOT EXISTS misfire_grace_seconds BIGINT",
         "ALTER TABLE scheduled_workflow ADD COLUMN IF NOT EXISTS retry_at TIMESTAMPTZ",
+        // Schedules saved through Conductor's API, and what they started
+        "ALTER TABLE scheduled_workflow ADD COLUMN IF NOT EXISTS definition JSONB",
+        "ALTER TABLE scheduled_workflow ADD COLUMN IF NOT EXISTS paused_reason TEXT",
+        r#"CREATE TABLE IF NOT EXISTS schedule_execution (
+            execution_id    TEXT PRIMARY KEY,
+            schedule_name   TEXT NOT NULL,
+            scheduled_time  TIMESTAMPTZ NOT NULL,
+            execution_time  TIMESTAMPTZ NOT NULL,
+            workflow_name   TEXT NOT NULL,
+            workflow_id     TEXT,
+            state           TEXT NOT NULL,
+            reason          TEXT,
+            zone_id         TEXT,
+            start_workflow_request JSONB NOT NULL
+        )"#,
+        "CREATE INDEX IF NOT EXISTS idx_schedule_execution_time \
+         ON schedule_execution (execution_time DESC)",
+        r#"CREATE TABLE IF NOT EXISTS schema_def (
+            name        TEXT NOT NULL,
+            version     INT NOT NULL,
+            definition  JSONB NOT NULL,
+            created_on  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_on  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (name, version)
+        )"#,
+        // Files of a workflow
+        r#"CREATE TABLE IF NOT EXISTS workflow_file (
+            file_id      TEXT PRIMARY KEY,
+            workflow_id  TEXT NOT NULL REFERENCES workflow(workflow_id) ON DELETE CASCADE,
+            task_id      TEXT,
+            file_name    TEXT,
+            content_type TEXT,
+            uploaded     BOOLEAN NOT NULL DEFAULT FALSE,
+            content      BYTEA,
+            created_on   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_on   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )"#,
+        "CREATE INDEX IF NOT EXISTS idx_workflow_file_workflow ON workflow_file (workflow_id)",
+        // Payloads that clients upload and then name in a request
+        r#"CREATE TABLE IF NOT EXISTS external_payload (
+            path        TEXT PRIMARY KEY,
+            data        JSONB NOT NULL,
+            created_on  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )"#,
         // Workflow tags column
         "ALTER TABLE workflow ADD COLUMN IF NOT EXISTS tags JSONB NOT NULL DEFAULT '[]'",
         "CREATE INDEX IF NOT EXISTS idx_workflow_tags ON workflow USING GIN (tags)",
@@ -291,6 +366,11 @@ pub async fn run_migrations_for_shard(pool: &DbPool, shard_label: &str) {
         "ALTER TABLE task ADD COLUMN IF NOT EXISTS enqueue_at TIMESTAMPTZ",
         "CREATE INDEX IF NOT EXISTS idx_task_enqueue_at \
          ON task (enqueue_at) WHERE enqueue_at IS NOT NULL AND status = 'SCHEDULED'",
+        // When a workflow that had ended was last retried
+        "ALTER TABLE workflow ADD COLUMN IF NOT EXISTS last_retried_time TIMESTAMPTZ",
+        // WAIT tasks that end by themselves
+        "CREATE INDEX IF NOT EXISTS idx_task_wait_until \
+         ON task (enqueue_at) WHERE enqueue_at IS NOT NULL AND status = 'IN_PROGRESS'",
         // Workflow templates
         r#"CREATE TABLE IF NOT EXISTS workflow_template (
             name        TEXT PRIMARY KEY,
@@ -314,10 +394,7 @@ pub async fn run_migrations_for_shard(pool: &DbPool, shard_label: &str) {
 
     let mut executed: u64 = 0;
     for &stmt in statements {
-        if let Err(e) = sqlx::query(stmt).execute(&mut *tx).await {
-            crate::metrics::record_migration_failure(shard_label);
-            panic!("Failed to run database migration: {e}");
-        }
+        sqlx::query(stmt).execute(&mut *tx).await?;
         executed += 1;
     }
 
@@ -336,4 +413,5 @@ pub async fn run_migrations_for_shard(pool: &DbPool, shard_label: &str) {
         lock_wait_secs = lock_wait_secs,
         "Database migrations completed"
     );
+    Ok(())
 }

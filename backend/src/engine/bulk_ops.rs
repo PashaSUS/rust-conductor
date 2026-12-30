@@ -40,7 +40,7 @@ impl WorkflowEngine {
             .map(|id| {
                 let id = id.clone();
                 async move {
-                    let result = self.retry_workflow(&id).await.map(|_| ());
+                    let result = self.retry_workflow(&id, false).await;
                     (id, result)
                 }
             })
@@ -48,13 +48,17 @@ impl WorkflowEngine {
         Ok(collect_bulk_results(join_all(futs).await))
     }
 
-    pub async fn bulk_restart(&self, workflow_ids: &[String]) -> Result<BulkResponse, EngineError> {
+    pub async fn bulk_restart(
+        &self,
+        workflow_ids: &[String],
+        use_latest_definitions: bool,
+    ) -> Result<BulkResponse, EngineError> {
         let futs: Vec<_> = workflow_ids
             .iter()
             .map(|id| {
                 let id = id.clone();
                 async move {
-                    let result = self.restart_workflow(&id).await.map(|_| ());
+                    let result = self.restart_workflow(&id, use_latest_definitions).await;
                     (id, result)
                 }
             })
@@ -142,7 +146,7 @@ mod tests {
         assert_eq!(response.bulk_successful_results, vec!["wf-ok"]);
         assert_eq!(
             response.bulk_error_results.get("wf-missing"),
-            Some(&"Not found: missing".to_string())
+            Some(&"missing".to_string())
         );
     }
 

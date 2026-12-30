@@ -1,6 +1,6 @@
 use rdkafka::Message;
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{CommitMode, Consumer, StreamConsumer};
+use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -83,7 +83,15 @@ impl KafkaTaskQueue {
             let consumer: StreamConsumer = ClientConfig::new()
                 .set("bootstrap.servers", &self.brokers)
                 .set("group.id", format!("conductor-workers-{task_type}"))
-                .set("enable.auto.commit", "false")
+                // Offsets are stored per message and committed in the background.
+                // One commit request per message can outrun the coordinator under
+                // load: heartbeats then wait behind the commits, the session times
+                // out and the queue stalls until the group has rebalanced.
+                // A message seen again after a crash is harmless, because only a
+                // SCHEDULED task can be claimed.
+                .set("enable.auto.commit", "true")
+                .set("enable.auto.offset.store", "false")
+                .set("auto.commit.interval.ms", "500")
                 .set("auto.offset.reset", "earliest")
                 .set("session.timeout.ms", "10000")
                 .set("max.poll.interval.ms", "300000")
@@ -158,7 +166,7 @@ impl KafkaTaskQueue {
                     .and_then(|r| r.ok())
                     .map(|s| s.to_string());
                 if task_id.is_some() {
-                    let _ = consumer.commit_message(&msg, CommitMode::Async);
+                    let _ = consumer.store_offset_from_message(&msg);
                     tracing::debug!(task_type = %task_type, task_id = ?task_id, "Kafka dequeue success");
                 }
                 task_id
@@ -196,7 +204,7 @@ impl KafkaTaskQueue {
                 Ok(Ok(msg)) => {
                     if let Some(Ok(task_id)) = msg.payload_view::<str>() {
                         results.push(task_id.to_string());
-                        let _ = consumer.commit_message(&msg, CommitMode::Async);
+                        let _ = consumer.store_offset_from_message(&msg);
                     }
                 }
                 _ => break, // timeout or error — stop polling

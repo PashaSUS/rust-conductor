@@ -159,7 +159,7 @@ impl WorkflowEngine {
                 | "WAIT"
                 | "HTTP"
                 | "EVENT"
-        )
+        ) || super::agent::task::is_agent_task(task_type)
     }
 
     // ── Admin task operations ──
@@ -208,8 +208,7 @@ impl WorkflowEngine {
             for (task_id, workflow_id, domain) in result? {
                 self.set_task_routing(&task_id, &workflow_id).await?;
                 let queue_name = super::queue_name_for(task_type, domain.as_deref());
-                self.queue
-                    .enqueue(&queue_name, &task_id)
+                self.enqueue_task(&queue_name, &task_id)
                     .await
                     .map_err(EngineError::Redis)?;
                 count += 1;

@@ -294,10 +294,7 @@ fn resolve_string_unresolved_expression() {
     let input = json!({});
     let outputs = HashMap::new();
     let result = resolve_string_value("${workflow.input.missing}", &input, &outputs, "wf-1");
-    // Unresolved single expression returns None from resolve_expression,
-    // but since it's a pure expression, it falls through to interpolation
-    // Verify it preserves the unresolved expression
-    assert!(result.is_string());
+    assert!(result.is_null());
 }
 
 #[test]
@@ -786,6 +783,7 @@ fn task_def_defaults() {
 #[test]
 fn poll_task_serde() {
     let poll = PollTask {
+        output_data: Default::default(),
         task_id: "t-1".to_string(),
         workflow_instance_id: "wf-1".to_string(),
         task_type: "SIMPLE".to_string(),
@@ -801,6 +799,7 @@ fn poll_task_serde() {
         priority: 0,
         worker_id: None,
         env_vars: None,
+        runtime_metadata: None,
     };
     let json_str = serde_json::to_string(&poll).unwrap();
     let parsed: PollTask = serde_json::from_str(&json_str).unwrap();
@@ -822,13 +821,13 @@ fn bulk_response_default() {
 fn engine_error_display() {
     use super::EngineError;
     let err = EngineError::NotFound("workflow xyz".into());
-    assert_eq!(err.to_string(), "Not found: workflow xyz");
+    assert_eq!(err.to_string(), "workflow xyz");
     let err = EngineError::Database("connection refused".into());
     assert_eq!(err.to_string(), "Database error: connection refused");
     let err = EngineError::Redis("timeout".into());
     assert_eq!(err.to_string(), "Redis error: timeout");
     let err = EngineError::InvalidState("already completed".into());
-    assert_eq!(err.to_string(), "Invalid state: already completed");
+    assert_eq!(err.to_string(), "already completed");
 }
 
 #[test]
@@ -1221,6 +1220,7 @@ fn task_timeout_policy_serde() {
 #[test]
 fn workflow_full_json_roundtrip() {
     let wf = Workflow {
+        create_time: 0,
         workflow_id: "wf-1".to_string(),
         workflow_name: "test".to_string(),
         workflow_version: 1,
@@ -1356,6 +1356,7 @@ fn contract_workflow_def_json_field_names() {
 #[test]
 fn contract_workflow_task_json_field_names() {
     let task = WorkflowTask {
+        metadata: None,
         name: "task1".to_string(),
         task_reference_name: "t1_ref".to_string(),
         task_type: "SIMPLE".to_string(),
@@ -1370,7 +1371,7 @@ fn contract_workflow_task_json_field_names() {
         default_case: vec![],
         case_expression: None,
         case_value_param: None,
-        loop_condition: None,
+        loop_condition: Some("false".into()),
         loop_over: vec![],
         retry_count: None,
         evaluator_type: None,
@@ -1420,6 +1421,7 @@ fn contract_workflow_task_json_field_names() {
 #[test]
 fn contract_workflow_runtime_json_field_names() {
     let wf = Workflow {
+        create_time: 0,
         workflow_id: "wf-1".to_string(),
         workflow_name: "test".to_string(),
         workflow_version: 1,
@@ -1427,20 +1429,20 @@ fn contract_workflow_runtime_json_field_names() {
         input: json!({}),
         output: json!({}),
         tasks: vec![],
-        correlation_id: None,
+        correlation_id: Some("c".into()),
         start_time: 1000,
-        end_time: None,
+        end_time: Some(3000),
         update_time: 2000,
         created_by: None,
         updated_by: None,
-        reason_for_incompletion: None,
+        reason_for_incompletion: Some("r".into()),
         workflow_definition: None,
         priority: 0,
         variables: HashMap::new(),
         failed_reference_task_names: vec![],
         owner_app: None,
-        parent_workflow_id: None,
-        parent_workflow_task_id: None,
+        parent_workflow_id: Some("p".into()),
+        parent_workflow_task_id: Some("t".into()),
         re_run_from_workflow_id: None,
         event: None,
         task_to_domain: HashMap::new(),
@@ -1483,10 +1485,10 @@ fn contract_start_workflow_request_field_names() {
         correlation_id: Some("corr".to_string()),
         task_to_domain: HashMap::new(),
         priority: 0,
-        external_input_payload_storage_path: None,
-        idempotency_key: None,
+        external_input_payload_storage_path: Some("p".into()),
+        idempotency_key: Some("k".into()),
         idempotency_strategy: None,
-        workflow_def: None,
+        workflow_def: Some(serde_json::from_value(json!({ "name": "wf", "tasks": [] })).unwrap()),
         created_by: None,
         tags: vec![],
         parent_workflow_id: None,
@@ -1511,9 +1513,9 @@ fn contract_task_update_request_field_names() {
         workflow_instance_id: "wf-1".to_string(),
         status: TaskStatus::Completed,
         output_data: json!({}),
-        reason_for_incompletion: None,
+        reason_for_incompletion: Some("r".into()),
         callback_after_seconds: 0,
-        worker_id: None,
+        worker_id: Some("w".into()),
         logs: vec![],
         external_output_payload_storage_path: None,
         sub_workflow_id: None,
@@ -1536,6 +1538,7 @@ fn contract_task_update_request_field_names() {
 #[test]
 fn contract_poll_task_field_names() {
     let poll = PollTask {
+        output_data: Default::default(),
         task_id: "t-1".to_string(),
         workflow_instance_id: "wf-1".to_string(),
         task_type: "SIMPLE".to_string(),
@@ -1551,6 +1554,7 @@ fn contract_poll_task_field_names() {
         priority: 0,
         worker_id: None,
         env_vars: None,
+        runtime_metadata: None,
     };
     let v = serde_json::to_value(&poll).unwrap();
     assert!(v.get("taskId").is_some());
@@ -1602,6 +1606,7 @@ fn contract_task_def_field_names() {
         output_schema: None,
         enforce_schema: false,
         env_vars: None,
+        runtime_metadata: vec![],
         retry_on_errors: vec![],
         input_parameter_definitions: vec![],
         output_parameter_definitions: vec![],

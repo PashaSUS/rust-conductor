@@ -68,7 +68,7 @@ impl WorkflowEngine {
             .map_err(|e| EngineError::Database(e.to_string()))?;
         if result.rows_affected() == 0 {
             return Err(EngineError::NotFound(format!(
-                "Event handler not found: {name}"
+                "EventHandler with name {name} not found!"
             )));
         }
         Ok(())

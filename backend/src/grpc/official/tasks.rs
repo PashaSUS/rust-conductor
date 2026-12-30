@@ -3,6 +3,7 @@ use tonic::{Request, Response, Status};
 
 use super::pb;
 use crate::engine::WorkflowEngine;
+use crate::engine::search::TaskSearch;
 use crate::grpc::metadata::engine_err_to_status;
 use crate::grpc::proto_conv;
 
@@ -151,15 +152,14 @@ impl pb::task_service_server::TaskService for OfficialTaskServiceImpl {
         let req = request.into_inner();
         let result = self
             .engine
-            .search_tasks(
-                None,
-                None,
-                None,
-                opt(&req.free_text),
-                opt(&req.query),
-                req.start,
-                req.size,
-            )
+            .search_tasks(TaskSearch {
+                free_text: opt(&req.free_text),
+                query: opt(&req.query),
+                start: req.start,
+                size: req.size,
+                sort: opt(&req.sort),
+                ..Default::default()
+            })
             .await
             .map_err(engine_err_to_status)?;
         Ok(Response::new(pb::OfSearchTasksResponse {

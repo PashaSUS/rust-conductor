@@ -1,0 +1,1 @@
+(function() {  var validated = $.validated;  var normalized = $.normalized;  var data = (validated && !validated.needs_normalize) ? validated : (normalized || {});  var extra = (validated && validated.extra) ? validated.extra : {};  return {approved: data.approved === true, reason: data.reason || '', extra: extra};})()

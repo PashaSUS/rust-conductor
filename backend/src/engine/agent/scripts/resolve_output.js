@@ -1,0 +1,1 @@
+(function() {  var fixed = $.fixed_output;  var edited = $.edited_output;  if (edited != null && edited !== '' && edited !== 'null') {  return {result: edited, finishReason: 'STOP'};  } else if (fixed != null && fixed !== '' && fixed !== 'null') {  return {result: fixed, finishReason: 'STOP'};  } else {  return {result: $.llm_result, finishReason: $.finish_reason};  }})()

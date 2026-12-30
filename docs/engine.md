@@ -138,6 +138,19 @@ These are evaluated during advancement — no queue round-trip:
 | `EVENT` | Wait for external event | Registers a listener, no external work |
 | `MAP` | Fan-out across array items | Creates N sub-tasks + auto-JOIN — configurable parallelism |
 | `WAIT_FOR_SIGNAL` | Wait for inter-workflow signal | Creates IN_PROGRESS task, completed by `send_signal()` |
+| `LLM_CHAT_COMPLETE`, `LLM_TEXT_COMPLETE` | Ask a language model | Runs in the background, does not hold up the workflow |
+| `LIST_MCP_TOOLS`, `CALL_MCP_TOOL`, `LIST_API_TOOLS` | Find and call the tools of a server | As above |
+| `AGENT`, `GET_AGENT_CARD`, `CANCEL_AGENT` | Work with an agent elsewhere (A2A) | As above |
+| `PLAN_AND_COMPILE`, `PLANNER_CONTEXT_FETCH` | Turn the plan of a model into a workflow | As above |
+
+#### Agents
+
+`src/engine/agent/` turns an agent into a workflow definition with the same tasks as Conductor OSS: the model runs in a
+`DO_WHILE`, tools in a `FORK`, teams as `SUB_WORKFLOW`s, approvals as `HUMAN` tasks. The description of the agent is kept in
+the metadata of the definition. Tools of the kind `worker` go to workers like every `SIMPLE` task.
+
+The events of a run (`/api/agent/stream/{id}`) follow from the state of its workflow. They are kept in Redis for 7 days, or
+5 minutes after the run ends, so any replica can serve them. Agents of a team add to the stream of the first one.
 
 #### JavaScript in `SWITCH`, `INLINE` and `DO_WHILE`
 
@@ -175,6 +188,8 @@ cannot be optional.
 | `retryLogic` | `FIXED` | `FIXED`: the base delay. `LINEAR_BACKOFF`: base × `backoffScaleFactor` × retry number. `EXPONENTIAL_BACKOFF`: base × 2^(retry number − 1) |
 | `backoffScaleFactor` | `1` | Used by `LINEAR_BACKOFF` only |
 | `retryOnErrors` | empty | When set, retry a `FAILED` task only if its reason contains one of these texts |
+| `responseTimeoutSeconds` | `600` | A task without an update for this long is timed out |
+| `timeoutSeconds` | `3600` | The longest a task may take in all; `0` is unlimited |
 | `timeoutPolicy` | `RETRY` | `TIME_OUT_WF`: a timed-out task fails the workflow without a retry |
 
 Never retried: `FAILED_WITH_TERMINAL_ERROR`, a task without a registered definition, and system tasks
@@ -213,7 +228,7 @@ A periodic background task that ensures the system self-heals:
 | Check | Condition | Action | Why? |
 |-------|-----------|--------|------|
 | Orphaned tasks | SCHEDULED > 30s ago, not waiting for a retry delay | Re-enqueue to task queue | Worker may have crashed before acknowledging |
-| Task timeouts | IN_PROGRESS > 10 min | Mark TIMED_OUT, then [retry](#task-retries) or fail | Worker may have crashed mid-execution |
+| Task timeouts | IN_PROGRESS longer than `responseTimeoutSeconds` without an update, or than `timeoutSeconds` in all | Mark TIMED_OUT, then [retry](#task-retries) or fail | Worker may have crashed mid-execution |
 | Sub-workflow stuck | Parent waiting, child finished | Advance parent | Completion event may have been lost |
 | Stuck workflows | RUNNING, no pending tasks except a `JOIN` | Re-trigger advance | Edge case: all tasks done but workflow not completed |
 
@@ -260,9 +275,9 @@ Workflow definitions can specify:
 A partial unique index prevents scheduling the same task reference twice for a workflow:
 
 ```sql
-CREATE UNIQUE INDEX idx_task_unique_ref 
-ON task (workflow_id, reference_task_name) 
-WHERE status NOT IN ('COMPLETED', 'FAILED', ...);
+CREATE UNIQUE INDEX idx_task_unique_attempt
+ON task (workflow_instance_id, reference_task_name)
+WHERE status NOT IN ('FAILED', 'FAILED_WITH_TERMINAL_ERROR', 'TIMED_OUT', 'CANCELED');
 ```
 
 **Why?** Concurrent advancement attempts (before the lock takes effect) could create duplicate tasks. The unique index is the last line of defense.
@@ -276,6 +291,7 @@ WHERE status NOT IN ('COMPLETED', 'FAILED', ...);
 | `NotFound` | 404 | `NOT_FOUND` | Workflow/task/definition doesn't exist |
 | `Conflict` | 409 | `FAILED_PRECONDITION` | Invalid state transition or duplicate key |
 | `InvalidInput` | 400 | `INVALID_ARGUMENT` | Malformed request |
+| `Validation` | 400 | `INVALID_ARGUMENT` | Refused definition or request, with a list of `validationErrors` |
 | `DatabaseError` | 500 | `INTERNAL` | PostgreSQL failure |
 | `QueueError` | 500 | `INTERNAL` | Kafka/Redis Streams failure |
 | `StorageError` | 500 | `INTERNAL` | S3 failure |
@@ -290,7 +306,11 @@ WHERE status NOT IN ('COMPLETED', 'FAILED', ...);
 | `engine/advance.rs` | Workflow advancement state machine |
 | `engine/advanced.rs` | Advanced features: signals, saga, checkpoints, inheritance, validation, heartbeat |
 | `engine/execution.rs` | Workflow start, get, search |
-| `engine/workflow_ops.rs` | Pause, resume, terminate, restart, retry |
+| `engine/workflow_ops.rs` | Pause, resume, terminate |
+| `engine/rerun.rs` | Restart, retry and rerun of workflows |
+| `engine/validation.rs` | Checks of definitions and requests |
+| `engine/search.rs`, `engine/search_query.rs` | Search |
+| `engine/schedule_api.rs` | Schedules saved through Conductor's API |
 | `engine/task_ops.rs` | Task poll, update, routing |
 | `engine/retry.rs` | Task retries: decision, delay, dispatch when due |
 | `engine/system_tasks.rs` | FORK, JOIN, DECISION, SUB_WORKFLOW, MAP, WAIT_FOR_SIGNAL, etc. |

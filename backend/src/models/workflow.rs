@@ -10,7 +10,8 @@ use super::task::TaskResult;
 pub(crate) fn default_version() -> i32 {
     1
 }
-fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+/// Java clients may send null for anything they did not set.
+pub(crate) fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Default + Deserialize<'de>,
@@ -29,15 +30,17 @@ pub(crate) fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowDef {
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default = "default_version")]
     pub version: i32,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub tasks: Vec<WorkflowTask>,
     /// Netflix-Conductor–compatible list of input parameter names.
     /// Kept as a plain `Vec<String>` for backwards compatibility.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub input_parameters: Vec<String>,
     /// Optional, richer parameter metadata (name + description + type + default + required).
     /// This is an *additive* field that is ignored by standard Netflix Conductor clients,
@@ -45,74 +48,78 @@ pub struct WorkflowDef {
     /// When present, the engine uses these entries at `startWorkflow` time to:
     ///   * apply `default_value` for missing inputs,
     ///   * reject the request with 400 if a `required` parameter is absent and no default is set.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub input_parameter_definitions: Vec<WorkflowInputParameterDef>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub output_parameters: HashMap<String, Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_workflow: Option<String>,
     #[serde(default = "default_schema_version")]
     pub schema_version: i32,
     #[serde(default = "default_true")]
     pub restartable: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub workflow_status_listener_enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_email: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub timeout_policy: TimeoutPolicy,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub timeout_seconds: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub variables: HashMap<String, Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub input_template: HashMap<String, Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_app: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_time: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_time: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_status_listener_sink: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_config: Option<RateLimitConfig>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<SchemaDef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<SchemaDef>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub enforce_schema: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<HashMap<String, Value>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_config: Option<CacheConfig>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub masked_fields: Vec<String>,
     /// Webhook URL called (POST) when the workflow completes successfully.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_complete_webhook: Option<String>,
     /// Webhook URL called (POST) when the workflow fails.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_failure_webhook: Option<String>,
     /// Tags for categorization and label-based filtering.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub tags: Vec<String>,
     /// SLA deadline in seconds from workflow start. Breaches are detected by the sweeper.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sla_deadline_seconds: Option<i64>,
     /// Enable saga pattern — run compensation tasks in reverse on failure.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub saga_enabled: bool,
     /// Base workflow name for inheritance. The child extends the parent's tasks.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_workflow: Option<String>,
     /// Base workflow version (defaults to latest if omitted).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_workflow_version: Option<i32>,
 }
 
@@ -121,94 +128,103 @@ pub struct WorkflowDef {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowTask {
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub task_reference_name: String,
     #[serde(rename = "type", default = "default_task_type_str")]
     pub task_type: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub input_parameters: HashMap<String, Value>,
     /// Rich, optional metadata describing each entry in `input_parameters`.
     /// Additive field that is ignored by Netflix Conductor clients, so
     /// definitions remain fully round-trip compatible. The frontend uses
     /// this to render per-input descriptions, type hints, and examples.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub input_parameter_definitions: Vec<TaskInputParameterDef>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub optional: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub start_delay: i32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub_workflow_param: Option<SubWorkflowParams>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub join_on: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub fork_tasks: Vec<Vec<WorkflowTask>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub decision_cases: HashMap<String, Vec<WorkflowTask>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub default_case: Vec<WorkflowTask>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_expression: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub case_value_param: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_condition: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub loop_over: Vec<WorkflowTask>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_count: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluator_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expression: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_expression: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_task_name_param: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_fork_join_tasks_param: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_fork_tasks_param: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_fork_tasks_input_param_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sink: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_definition: Option<Value>,
-    #[serde(default)]
+    /// Not used to run the task, except for the card of a remote agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limited: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub default_exclusive_join_task: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub async_complete: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_state_change: Option<HashMap<String, Vec<StateChangeEvent>>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub join_status: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_config: Option<CacheConfig>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissive: Option<bool>,
     /// Compensation task to run if this task fails (saga pattern).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compensation_task: Option<Box<WorkflowTask>>,
     /// For MAP tasks: the array items to iterate over (from input param name).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub map_items_param: Option<String>,
     /// For MAP tasks: max parallel sub-tasks (0 = unlimited).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub map_parallelism: Option<i32>,
     /// For MAP tasks: the template task to fan-out for each item.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub map_task: Option<Box<WorkflowTask>>,
     /// Heartbeat timeout in seconds. Workers must heartbeat within this.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_timeout_seconds: Option<i64>,
     /// Composite condition tree for advanced branching (AND/OR/NOT combinators).
     /// Used when evaluator_type = "composite" on DECISION/SWITCH tasks.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition_tree: Option<ConditionNode>,
 }
 
@@ -245,7 +261,7 @@ pub struct WorkflowInputParameterDef {
     pub param_type: Option<String>,
     /// If true, startWorkflow will fail with 400 when this parameter is missing
     /// and no `default_value` is provided.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub required: bool,
     /// Default value applied to the workflow input when the parameter is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,7 +292,7 @@ pub struct TaskInputParameterDef {
     pub param_type: Option<String>,
     /// If true, the input is required (purely informational at definition
     /// time — runtime validation is the worker's responsibility).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub required: bool,
     /// Default value rendered in the editor when the user adds the param.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,7 +307,7 @@ pub struct TaskInputParameterDef {
 pub struct StateChangeEvent {
     #[serde(rename = "type")]
     pub event_type: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<HashMap<String, Value>>,
 }
 
@@ -307,17 +323,17 @@ pub enum TimeoutPolicy {
 #[serde(rename_all = "camelCase")]
 pub struct SubWorkflowParams {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<i32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_to_domain: Option<HashMap<String, String>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_strategy: Option<IdempotencyStrategy>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_definition: Option<Value>,
 }
 
@@ -334,55 +350,57 @@ pub struct Workflow {
     pub input: Value,
     #[serde(default)]
     pub output: Value,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub tasks: Vec<TaskResult>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub create_time: i64,
     pub start_time: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_time: Option<i64>,
     pub update_time: i64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason_for_incompletion: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_definition: Option<WorkflowDef>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub priority: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub variables: HashMap<String, Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub failed_reference_task_names: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_app: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_workflow_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_workflow_task_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub re_run_from_workflow_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub task_to_domain: HashMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub failed_task_names: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_input_payload_storage_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_output_payload_storage_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_retried_time: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub history: Vec<Workflow>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limited: Option<bool>,
 }
 
@@ -412,33 +430,34 @@ impl std::fmt::Display for WorkflowStatus {
 
 //  Requests
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartWorkflowRequest {
+    #[serde(default, deserialize_with = "null_as_default")]
     pub name: String,
     /// 0, null or absent starts the latest version.
     #[serde(default, deserialize_with = "null_as_default")]
     pub version: i32,
     #[serde(default)]
     pub input: Value,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub priority: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub task_to_domain: HashMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_def: Option<WorkflowDef>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_input_payload_storage_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_key: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idempotency_strategy: Option<IdempotencyStrategy>,
     /// Tags for categorization.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub tags: Vec<String>,
     /// Internal: parent workflow id when started as a SUB_WORKFLOW child.
     /// Set atomically with the workflow INSERT to avoid a race where the
@@ -450,27 +469,27 @@ pub struct StartWorkflowRequest {
     pub parent_workflow_task_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RerunWorkflowRequest {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub re_run_from_workflow_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_input: Option<HashMap<String, Value>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub re_run_from_task_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_input: Option<HashMap<String, Value>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkipTaskRequest {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_input: Option<HashMap<String, Value>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_output: Option<HashMap<String, Value>>,
 }
 
@@ -481,17 +500,17 @@ pub struct SkipTaskRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduledWorkflow {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub schedule_id: String,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub cron_expression: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_at: Option<i64>,
     #[serde(default = "default_utc")]
     pub timezone: String,
     /// Skip a run that would start later than this. Unset = always run late.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub misfire_grace_seconds: Option<i64>,
     pub workflow_name: String,
     #[serde(default = "default_version")]
@@ -500,11 +519,11 @@ pub struct ScheduledWorkflow {
     pub workflow_input: Value,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_at: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run_at: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
 
@@ -518,11 +537,11 @@ fn default_utc() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowTemplate {
     pub name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub workflow_def: WorkflowDef,
     /// Parameter names that can be substituted when instantiating the template.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub parameters: Vec<String>,
 }
 
@@ -530,7 +549,7 @@ pub struct WorkflowTemplate {
 #[serde(rename_all = "camelCase")]
 pub struct InstantiateTemplateRequest {
     pub template_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub parameter_values: HashMap<String, Value>,
     #[serde(default)]
     pub input: Value,
@@ -542,10 +561,10 @@ pub struct InstantiateTemplateRequest {
 #[serde(rename_all = "camelCase")]
 pub struct ModifyWorkflowRequest {
     /// Tasks to append to the running workflow.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub add_tasks: Vec<WorkflowTask>,
     /// Reference names of tasks to remove (only unscheduled tasks).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub remove_task_refs: Vec<String>,
 }
 
@@ -576,7 +595,7 @@ pub struct WorkflowCheckpoint {
     /// Snapshot of workflow variables.
     pub variables_snapshot: Value,
     /// Optional label for the checkpoint.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
@@ -586,9 +605,9 @@ pub struct WorkflowCheckpoint {
 #[serde(rename_all = "camelCase")]
 pub struct ValidationResult {
     pub valid: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub errors: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub warnings: Vec<String>,
 }
 

@@ -1,0 +1,1 @@
+(function(){ if (!$.json || $.json === '{}') return 'no_plan'; try { var p = JSON.parse($.json); if (!p || typeof p !== 'object') return 'no_plan'; var ne = function(a){ return Array.isArray(a) && a.length > 0; }; if (!ne(p.steps) && !ne(p.validation) && !ne(p.on_success)) return 'no_plan'; return 'has_plan'; } catch(e) { return 'no_plan'; } })()

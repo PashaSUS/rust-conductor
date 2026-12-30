@@ -21,7 +21,7 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
 
 async fn bulk_pause(
     engine: web::Data<WorkflowEngine>,
-    body: web::Json<Vec<String>>,
+    body: web::Json<super::OneOrMany<String>>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
     let result = engine.bulk_pause(&body).await?;
     Ok(HttpResponse::Ok().json(result))
@@ -29,7 +29,7 @@ async fn bulk_pause(
 
 async fn bulk_resume(
     engine: web::Data<WorkflowEngine>,
-    body: web::Json<Vec<String>>,
+    body: web::Json<super::OneOrMany<String>>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
     let result = engine.bulk_resume(&body).await?;
     Ok(HttpResponse::Ok().json(result))
@@ -37,7 +37,7 @@ async fn bulk_resume(
 
 async fn bulk_retry(
     engine: web::Data<WorkflowEngine>,
-    body: web::Json<Vec<String>>,
+    body: web::Json<super::OneOrMany<String>>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
     let result = engine.bulk_retry(&body).await?;
     Ok(HttpResponse::Ok().json(result))
@@ -45,9 +45,12 @@ async fn bulk_retry(
 
 async fn bulk_restart(
     engine: web::Data<WorkflowEngine>,
-    body: web::Json<Vec<String>>,
+    query: web::Query<super::workflow::RestartQuery>,
+    body: web::Json<super::OneOrMany<String>>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
-    let result = engine.bulk_restart(&body).await?;
+    let result = engine
+        .bulk_restart(&body, query.use_latest_definitions.unwrap_or(false))
+        .await?;
     Ok(HttpResponse::Ok().json(result))
 }
 
@@ -89,7 +92,7 @@ struct BulkRemoveQuery {
 async fn bulk_remove(
     engine: web::Data<WorkflowEngine>,
     query: web::Query<BulkRemoveQuery>,
-    body: web::Json<Vec<String>>,
+    body: web::Json<super::OneOrMany<String>>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
     let archive = query.archive_workflow.unwrap_or(true);
     let result = engine.bulk_remove(&body, archive, false, None).await?;
@@ -99,7 +102,7 @@ async fn bulk_remove(
 async fn bulk_terminate_and_remove(
     engine: web::Data<WorkflowEngine>,
     query: web::Query<BulkRemoveQuery>,
-    body: web::Json<Vec<String>>,
+    body: web::Json<super::OneOrMany<String>>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
     let archive = query.archive_workflow.unwrap_or(true);
     let result = engine
@@ -117,16 +120,16 @@ struct BulkSearchQuery {
 async fn bulk_search(
     engine: web::Data<WorkflowEngine>,
     query: web::Query<BulkSearchQuery>,
-    body: web::Json<Vec<String>>,
+    body: web::Json<super::OneOrMany<String>>,
 ) -> Result<HttpResponse, crate::engine::EngineError> {
     let ids = body.into_inner();
     let found = engine
-        .get_workflows(ids.clone(), query.include_tasks.unwrap_or(true))
+        .get_workflows(ids.to_vec(), query.include_tasks.unwrap_or(true))
         .await?;
     let missing: std::collections::HashMap<&String, String> = ids
         .iter()
         .filter(|id| !found.iter().any(|w| &w.workflow_id == *id))
-        .map(|id| (id, format!("Workflow not found: {id}")))
+        .map(|id| (id, format!("No such workflow found by id: {id}")))
         .collect();
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "bulkErrorResults": missing,

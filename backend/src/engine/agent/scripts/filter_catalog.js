@@ -1,0 +1,1 @@
+(function() {  var tools = $.tools || [];  var lines = [];  for (var i = 0; i < tools.length; i++) {  lines.push('- ' + tools[i].name + ': ' + (tools[i].description || ''));  }  return {catalog: lines.join('\n'), maxTools: @@max_tools@@};})()

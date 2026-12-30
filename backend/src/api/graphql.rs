@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::engine::WorkflowEngine;
+use crate::engine::search::WorkflowSearch;
 use crate::models;
+use crate::models::summary_millis;
 
 // ── GraphQL Object Types ────────────────────────────────────────────────────
 
@@ -214,17 +216,14 @@ impl QueryRoot {
     ) -> Result<GqlWorkflowSearchResult> {
         let engine = ctx.data::<Arc<WorkflowEngine>>()?;
         let result = engine
-            .search_workflows_with_cursor(
-                status.as_deref(),
-                workflow_type.as_deref(),
-                free_text.as_deref(),
-                None,
-                start.unwrap_or(0),
-                size.unwrap_or(100),
-                None,
-                None,
-                false,
-            )
+            .search_workflows(WorkflowSearch {
+                status: status.as_deref(),
+                name: workflow_type.as_deref(),
+                free_text: free_text.as_deref(),
+                start: start.unwrap_or(0),
+                size: size.unwrap_or(100),
+                ..Default::default()
+            })
             .await?;
 
         Ok(GqlWorkflowSearchResult {
@@ -237,8 +236,12 @@ impl QueryRoot {
                     workflow_type: s.workflow_type,
                     version: s.version,
                     status: s.status.to_string(),
-                    start_time: s.start_time,
-                    end_time: s.end_time,
+                    // Epoch milliseconds, like every other time here
+                    start_time: Some(summary_millis(&s.start_time).to_string()),
+                    end_time: s
+                        .end_time
+                        .is_some()
+                        .then(|| summary_millis(&s.end_time).to_string()),
                     correlation_id: s.correlation_id,
                     priority: s.priority,
                 })
@@ -373,14 +376,14 @@ impl MutationRoot {
     /// Restart a completed/failed workflow
     async fn restart_workflow(&self, ctx: &Context<'_>, workflow_id: String) -> Result<bool> {
         let engine = ctx.data::<Arc<WorkflowEngine>>()?;
-        engine.restart_workflow(&workflow_id).await?;
+        engine.restart_workflow(&workflow_id, false).await?;
         Ok(true)
     }
 
     /// Retry a failed workflow from the failed task
     async fn retry_workflow(&self, ctx: &Context<'_>, workflow_id: String) -> Result<bool> {
         let engine = ctx.data::<Arc<WorkflowEngine>>()?;
-        engine.retry_workflow(&workflow_id).await?;
+        engine.retry_workflow(&workflow_id, false).await?;
         Ok(true)
     }
 

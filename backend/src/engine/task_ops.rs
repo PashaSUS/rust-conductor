@@ -7,9 +7,13 @@ use serde_json::Value;
 
 use super::WorkflowEngine;
 use super::error::EngineError;
-use super::rows::{TaskLogRow, TaskRow, TaskSummaryRow};
-use super::search_query;
+use super::rows::{TaskLogRow, TaskRow};
 use crate::models::*;
+
+pub(crate) fn parse_task_status(status: &str) -> Result<TaskStatus, EngineError> {
+    serde_json::from_value(Value::String(status.to_string()))
+        .map_err(|_| EngineError::InvalidInput(format!("Invalid task status: {status}")))
+}
 
 impl WorkflowEngine {
     pub async fn get_task(&self, task_id: &str) -> Result<TaskResult, EngineError> {
@@ -26,7 +30,9 @@ impl WorkflowEngine {
             return Ok(r.into());
         }
         tracing::error!(task_id = %task_id, "Task not found on any shard");
-        Err(EngineError::NotFound(format!("Task not found: {task_id}")))
+        Err(EngineError::NotFound(format!(
+            "Task not found for taskId: {task_id}"
+        )))
     }
 
     pub async fn poll_task(
@@ -80,14 +86,15 @@ impl WorkflowEngine {
                         return Ok(None);
                     }
 
+                    let (env_vars, runtime_metadata) = super::rows::split_env(r.env_vars);
                     return Ok(Some(PollTask {
                         task_id: r.task_id,
                         workflow_instance_id: r.workflow_instance_id,
-                        task_type: r.task_type,
+                        task_type: super::rows::visible_type(r.task_type, &r.task_def_name),
                         task_def_name: r.task_def_name,
                         reference_task_name: r.reference_task_name,
                         status: TaskStatus::InProgress,
-                        input_data: r.input_data,
+                        input_data: super::env_store::with_secrets(r.input_data),
                         scheduled_time: Some(r.scheduled_time.timestamp_millis()),
                         start_time: Some(now.timestamp_millis()),
                         callback_after_seconds: r.callback_after_seconds,
@@ -95,7 +102,9 @@ impl WorkflowEngine {
                         retry_count: r.retry_count,
                         priority: r.priority,
                         worker_id: worker_id.map(str::to_string),
-                        env_vars: r.env_vars,
+                        env_vars,
+                        runtime_metadata,
+                        output_data: r.output_data,
                     }));
                 }
             Ok::<Option<PollTask>, EngineError>(None)
@@ -118,13 +127,24 @@ impl WorkflowEngine {
             Err(e) => {
                 // DB lookup failed after dequeue — re-enqueue the task via Kafka so it is not lost
                 tracing::warn!(task_id = %task_id, error = %e, "Re-enqueuing task after poll DB failure");
-                let _ = self.queue.enqueue(&queue_name, &task_id).await;
+                let _ = self.enqueue_task(&queue_name, &task_id).await;
                 Err(e)
             }
         }
     }
 
     pub async fn update_task(&self, update: &TaskUpdateRequest) -> Result<String, EngineError> {
+        let uploaded = self
+            .named_payload(update.external_output_payload_storage_path.as_deref())
+            .await?;
+        if let Some(output_data) = uploaded {
+            return Box::pin(self.update_task(&TaskUpdateRequest {
+                output_data,
+                external_output_payload_storage_path: None,
+                ..update.clone()
+            }))
+            .await;
+        }
         let now = Utc::now();
         let status_str = update.status.to_string();
         let is_terminal = matches!(
@@ -175,6 +195,10 @@ impl WorkflowEngine {
                     )));
                 }
             }
+        }
+
+        if update.status == TaskStatus::InProgress {
+            return self.report_progress(update).await;
         }
 
         let db = self.shards.shard_for(&update.workflow_instance_id);
@@ -232,6 +256,71 @@ impl WorkflowEngine {
         Ok(update.task_id.clone())
     }
 
+    /// A worker that is not done yet gives the task back, to be polled again after
+    /// `callbackAfterSeconds`. With `extendLease` it keeps the task.
+    async fn report_progress(&self, update: &TaskUpdateRequest) -> Result<String, EngineError> {
+        let keeps = update.extend_lease;
+        let delay = update.callback_after_seconds.max(0);
+        let requeued: Option<(String, String, Option<String>)> = sqlx::query_as(concat!(
+            "UPDATE task SET output_data = COALESCE(NULLIF($2, 'null'::jsonb), output_data), update_time = NOW(), \
+                 worker_id = COALESCE($3, worker_id), reason_for_incompletion = $4, callback_after_seconds = $5, \
+                 status = CASE WHEN $6 OR w.system THEN 'IN_PROGRESS' ELSE 'SCHEDULED' END, \
+                 enqueue_at = CASE WHEN w.system THEN enqueue_at \
+                     WHEN NOT $6 AND $5 > 0 THEN NOW() + $5 * INTERVAL '1 second' END \
+             FROM (SELECT task_id AS id, task_type = 'HTTP' OR task_type IN ",
+            super::system_task_types!(),
+            " AS system FROM task WHERE task_id = $1) w \
+             WHERE task_id = w.id AND status IN ('SCHEDULED', 'IN_PROGRESS') \
+             RETURNING status, task_def_name, domain"
+        ))
+        .bind(&update.task_id)
+        .bind(&update.output_data)
+        .bind(&update.worker_id)
+        .bind(&update.reason_for_incompletion)
+        .bind(delay)
+        .bind(keeps)
+        .fetch_optional(self.shards.shard_for(&update.workflow_instance_id))
+        .await
+        .map_err(|e| {
+            tracing::error!(task_id = %update.task_id, error = %e, "DB error updating task progress");
+            EngineError::Database(e.to_string())
+        })?;
+        if let Some((status, name, domain)) = requeued
+            && status == "SCHEDULED"
+            && delay == 0
+        {
+            self.set_task_routing(&update.task_id, &update.workflow_instance_id)
+                .await?;
+            self.enqueue_task(
+                &super::queue_name_for(&name, domain.as_deref()),
+                &update.task_id,
+            )
+            .await
+            .map_err(EngineError::Redis)?;
+        }
+        Ok(update.task_id.clone())
+    }
+
+    /// Make the tasks that wait for their callback time available at once.
+    pub async fn reset_callbacks(&self, workflow_id: &str) -> Result<(), EngineError> {
+        let wf = self.get_workflow_status(workflow_id, false).await?;
+        if super::rerun::has_ended(&wf.status) {
+            return Err(EngineError::InvalidState(format!(
+                "Workflow is in terminal state. Status = {}",
+                wf.status
+            )));
+        }
+        sqlx::query(
+            "UPDATE task SET callback_after_seconds = 0, enqueue_at = NOW(), update_time = NOW() \
+             WHERE workflow_instance_id = $1 AND status = 'SCHEDULED' AND callback_after_seconds > 0 AND enqueue_at IS NOT NULL",
+        )
+        .bind(workflow_id)
+        .execute(self.shards.shard_for(workflow_id))
+        .await
+        .map_err(|e| EngineError::Database(e.to_string()))?;
+        self.dispatch_due_retries().await
+    }
+
     pub async fn ack_task(
         &self,
         task_id: &str,
@@ -276,7 +365,7 @@ impl WorkflowEngine {
         let (mut tasks, failed) = self.claim_tasks(&task_ids, worker_id).await;
         for task_id in failed {
             // Put it back in the queue so the task is not lost.
-            let _ = self.queue.enqueue(&queue_name, &task_id).await;
+            let _ = self.enqueue_task(&queue_name, &task_id).await;
         }
         if tasks.len() < task_ids.len() {
             tracing::warn!(
@@ -349,22 +438,27 @@ impl WorkflowEngine {
         let mut tasks = Vec::with_capacity(task_ids.len());
         for (ids, rows) in join_all(claims).await {
             match rows {
-                Ok(rows) => tasks.extend(rows.into_iter().map(|r| PollTask {
-                    task_id: r.task_id,
-                    workflow_instance_id: r.workflow_instance_id,
-                    task_type: r.task_type,
-                    task_def_name: r.task_def_name,
-                    reference_task_name: r.reference_task_name,
-                    status: TaskStatus::InProgress,
-                    input_data: r.input_data,
-                    scheduled_time: Some(r.scheduled_time.timestamp_millis()),
-                    start_time: Some(now.timestamp_millis()),
-                    callback_after_seconds: r.callback_after_seconds,
-                    poll_count: r.poll_count,
-                    retry_count: r.retry_count,
-                    priority: r.priority,
-                    worker_id: r.worker_id,
-                    env_vars: r.env_vars,
+                Ok(rows) => tasks.extend(rows.into_iter().map(|r| {
+                    let (env_vars, runtime_metadata) = super::rows::split_env(r.env_vars);
+                    PollTask {
+                        task_id: r.task_id,
+                        workflow_instance_id: r.workflow_instance_id,
+                        task_type: super::rows::visible_type(r.task_type, &r.task_def_name),
+                        task_def_name: r.task_def_name,
+                        reference_task_name: r.reference_task_name,
+                        status: TaskStatus::InProgress,
+                        input_data: super::env_store::with_secrets(r.input_data),
+                        scheduled_time: Some(r.scheduled_time.timestamp_millis()),
+                        start_time: Some(now.timestamp_millis()),
+                        callback_after_seconds: r.callback_after_seconds,
+                        poll_count: r.poll_count,
+                        retry_count: r.retry_count,
+                        priority: r.priority,
+                        worker_id: r.worker_id,
+                        env_vars,
+                        runtime_metadata,
+                        output_data: r.output_data,
+                    }
                 })),
                 Err(e) => {
                     tracing::warn!(tasks = ids.len(), error = %e, "Batch poll: claim failed");
@@ -410,159 +504,6 @@ impl WorkflowEngine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn search_tasks(
-        &self,
-        workflow_id: Option<&str>,
-        task_type: Option<&str>,
-        status: Option<&str>,
-        free_text: Option<&str>,
-        query: Option<&str>,
-        start: i64,
-        size: i64,
-    ) -> Result<SearchResult<TaskSummary>, EngineError> {
-        let mut where_clause = String::from(" WHERE 1=1");
-        where_clause.push_str(&search_query::task_conditions(query)?);
-
-        if let Some(wid) = workflow_id {
-            where_clause.push_str(&format!(
-                " AND workflow_instance_id = '{}'",
-                wid.replace('\'', "")
-            ));
-        }
-        if let Some(tt) = task_type {
-            where_clause.push_str(&format!(" AND task_type = '{}'", tt.replace('\'', "")));
-        }
-        if let Some(s) = status {
-            where_clause.push_str(&format!(" AND status = '{}'", s.replace('\'', "")));
-        }
-        if let Some(ft) = search_query::free_text(free_text) {
-            let safe = ft.replace('\'', "");
-            where_clause.push_str(&format!(
-                " AND (task_def_name ILIKE '%{safe}%' OR reference_task_name ILIKE '%{safe}%' OR task_id ILIKE '%{safe}%')"
-            ));
-        }
-
-        // If we know the workflow_id, route to the specific read shard
-        if let Some(wid) = workflow_id {
-            let db = self.shards.read_shard_for(wid);
-            return self
-                .search_tasks_on_shard(db, &where_clause, start, size)
-                .await;
-        }
-
-        // Parallel fan-out across all read shards
-        let fetch_size = size + start;
-        let count_query = format!("SELECT COUNT(*) FROM task{where_clause}");
-        let data_query = format!(
-            "SELECT task_id, workflow_instance_id, task_type, task_def_name, reference_task_name, status, scheduled_time, start_time, end_time, update_time FROM task{where_clause} ORDER BY scheduled_time DESC LIMIT {fetch_size} OFFSET 0"
-        );
-
-        let futs: Vec<_> = self
-            .shards
-            .read_shards()
-            .iter()
-            .map(|shard| {
-                // Safe as SQL: the conditions hold no unescaped quotes from outside
-                let cq = count_query.clone();
-                let dq = data_query.clone();
-                async move {
-                    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(cq))
-                        .fetch_one(shard)
-                        .await
-                        .map_err(|e| EngineError::Database(e.to_string()))?;
-                    let rows = sqlx::query_as::<_, TaskSummaryRow>(sqlx::AssertSqlSafe(dq))
-                        .fetch_all(shard)
-                        .await
-                        .map_err(|e| EngineError::Database(e.to_string()))?;
-                    Ok::<_, EngineError>((count, rows))
-                }
-            })
-            .collect();
-
-        let results = join_all(futs).await;
-        let mut total: i64 = 0;
-        let mut all_results = Vec::new();
-        for result in results {
-            let (count, rows) = result?;
-            total += count;
-            all_results.extend(rows);
-        }
-
-        // Sort merged results and apply pagination
-        all_results.sort_by_key(|t| std::cmp::Reverse(t.scheduled_time));
-        let paged: Vec<TaskSummary> = all_results
-            .into_iter()
-            .skip(start as usize)
-            .take(size as usize)
-            .map(|r| self.task_summary_from_row(r))
-            .collect();
-
-        Ok(SearchResult {
-            total_hits: total,
-            results: paged,
-            next_cursor: None,
-        })
-    }
-
-    async fn search_tasks_on_shard(
-        &self,
-        db: &crate::store::postgres::DbPool,
-        where_clause: &str,
-        start: i64,
-        size: i64,
-    ) -> Result<SearchResult<TaskSummary>, EngineError> {
-        // Safe as SQL: the conditions hold no unescaped quotes from outside
-        let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT COUNT(*) FROM task{where_clause}"
-        )))
-        .fetch_one(db)
-        .await
-        .map_err(|e| EngineError::Database(e.to_string()))?;
-
-        let rows = sqlx::query_as::<_, TaskSummaryRow>(
-            sqlx::AssertSqlSafe(format!(
-                "SELECT task_id, workflow_instance_id, task_type, task_def_name, reference_task_name, status, scheduled_time, start_time, end_time, update_time FROM task{where_clause} ORDER BY scheduled_time DESC LIMIT {size} OFFSET {start}"
-            )),
-        )
-        .fetch_all(db)
-        .await
-        .map_err(|e| EngineError::Database(e.to_string()))?;
-
-        Ok(SearchResult {
-            total_hits: total,
-            results: rows
-                .into_iter()
-                .map(|r| self.task_summary_from_row(r))
-                .collect(),
-            next_cursor: None,
-        })
-    }
-
-    fn task_summary_from_row(&self, r: TaskSummaryRow) -> TaskSummary {
-        TaskSummary {
-            task_id: Some(r.task_id),
-            workflow_id: Some(r.workflow_instance_id),
-            task_type: Some(r.task_type),
-            task_def_name: Some(r.task_def_name),
-            status: serde_json::from_value(Value::String(r.status)).ok(),
-            scheduled_time: Some(r.scheduled_time.timestamp_millis().to_string()),
-            start_time: r.start_time.map(|t| t.timestamp_millis().to_string()),
-            end_time: r.end_time.map(|t| t.timestamp_millis().to_string()),
-            update_time: Some(r.update_time.timestamp_millis().to_string()),
-            input: None,
-            output: None,
-            reason_for_incompletion: None,
-            correlation_id: None,
-            execution_time: None,
-            queue_wait_time: None,
-            domain: None,
-            workflow_type: None,
-            workflow_priority: None,
-            external_input_payload_storage_path: None,
-            external_output_payload_storage_path: None,
-        }
-    }
-
     /// Reports a task's result, then polls for the worker's next task of the
     /// same type. Nothing is polled when the reported task is not finished.
     pub async fn update_task_and_poll(
@@ -624,63 +565,38 @@ impl WorkflowEngine {
 
     // ── Update task by reference name ──
 
+    /// Update the open task with this reference name. `None` = there is none.
     pub async fn update_task_by_ref_name(
         &self,
         workflow_id: &str,
         task_ref_name: &str,
         status: &str,
         output: &Value,
-    ) -> Result<String, EngineError> {
-        let db = self.shards.shard_for(workflow_id);
-        let now = Utc::now();
-
+        worker_id: Option<&str>,
+    ) -> Result<Option<String>, EngineError> {
+        let status: TaskStatus = parse_task_status(status)?;
         let task_id: Option<String> = sqlx::query_scalar(
-            "SELECT task_id FROM task WHERE workflow_instance_id = $1 AND reference_task_name = $2 ORDER BY seq DESC, retry_count DESC LIMIT 1",
+            "SELECT task_id FROM task WHERE workflow_instance_id = $1 AND reference_task_name = $2 \
+             AND status IN ('SCHEDULED', 'IN_PROGRESS') ORDER BY seq DESC, retry_count DESC LIMIT 1",
         )
         .bind(workflow_id)
         .bind(task_ref_name)
-        .fetch_optional(db)
+        .fetch_optional(self.shards.shard_for(workflow_id))
         .await
         .map_err(|e| EngineError::Database(e.to_string()))?;
-
-        let task_id = task_id.ok_or_else(|| {
-            EngineError::NotFound(format!(
-                "Task with ref name {task_ref_name} not found in workflow {workflow_id}"
-            ))
-        })?;
-
-        let parsed_status: TaskStatus =
-            serde_json::from_value(Value::String(status.to_string()))
-                .map_err(|_| EngineError::InvalidState(format!("Invalid task status: {status}")))?;
-
-        let is_terminal = super::is_task_terminal(&parsed_status);
-
-        sqlx::query(
-            "UPDATE task SET status = $2, output_data = $3, update_time = $4, end_time = CASE WHEN $5 THEN $4 ELSE end_time END WHERE task_id = $1",
-        )
-        .bind(&task_id)
-        .bind(status)
-        .bind(output)
-        .bind(now)
-        .bind(is_terminal)
-        .execute(db)
+        let Some(task_id) = task_id else {
+            return Ok(None);
+        };
+        self.update_task(&TaskUpdateRequest {
+            task_id,
+            workflow_instance_id: workflow_id.to_string(),
+            status,
+            output_data: output.clone(),
+            worker_id: worker_id.map(str::to_string),
+            ..Default::default()
+        })
         .await
-        .map_err(|e| EngineError::Database(e.to_string()))?;
-
-        if is_terminal {
-            let _ = self.delete_task_routing(&task_id).await;
-        }
-
-        if parsed_status == TaskStatus::Completed
-            || parsed_status == TaskStatus::CompletedWithErrors
-        {
-            self.advance_workflow(workflow_id).await?;
-        } else if super::is_task_failed(&parsed_status) {
-            self.handle_task_failure(workflow_id, &task_id, &parsed_status, None)
-                .await?;
-        }
-
-        Ok(task_id)
+        .map(Some)
     }
 
     // ── In-progress tasks ──

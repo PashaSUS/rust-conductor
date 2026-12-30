@@ -4,10 +4,38 @@ use super::WorkflowEngine;
 use super::error::EngineError;
 use super::rows::OrphanedTaskRow;
 
+/// For tasks without a definition.
+const DEFAULT_RESPONSE_TIMEOUT_SECS: i64 = 600;
+
 impl WorkflowEngine {
     /// Scans for orphaned tasks across all shards: SCHEDULED worker tasks in
     /// DB but missing from Redis queues. Also times out stale IN_PROGRESS
     /// **worker** tasks. System tasks are never touched.
+    /// Queue the SCHEDULED worker tasks of one workflow again, then look for its
+    /// next step. Returns whether there were any; a task that was still queued
+    /// is only handed out once.
+    pub async fn repair_workflow(&self, workflow_id: &str) -> Result<bool, EngineError> {
+        self.get_workflow_status(workflow_id, false).await?;
+        let waiting = sqlx::query_as::<_, OrphanedTaskRow>(concat!(
+            "SELECT task_id, task_def_name, workflow_instance_id, domain FROM task \
+             WHERE workflow_instance_id = $1 AND status = 'SCHEDULED' AND enqueue_at IS NULL AND task_type NOT IN ",
+            super::system_task_types!(),
+        ))
+        .bind(workflow_id)
+        .fetch_all(self.shards.shard_for(workflow_id))
+        .await
+        .map_err(|e| EngineError::Database(e.to_string()))?;
+        for task in &waiting {
+            self.set_task_routing(&task.task_id, workflow_id).await?;
+            let queue = super::queue_name_for(&task.task_def_name, task.domain.as_deref());
+            self.enqueue_task(&queue, &task.task_id)
+                .await
+                .map_err(EngineError::Redis)?;
+        }
+        self.decide_workflow(workflow_id).await?;
+        Ok(!waiting.is_empty())
+    }
+
     pub async fn sweep_orphaned_tasks(&self) -> Result<u64, EngineError> {
         let mut recovered: u64 = 0;
 
@@ -15,12 +43,12 @@ impl WorkflowEngine {
             // 1. Re-queue orphaned SCHEDULED *worker* tasks.
             //    SELECT candidates first, then UPDATE + enqueue each one
             //    individually so a single Kafka failure doesn't block the rest.
-            let orphans = sqlx::query_as::<_, OrphanedTaskRow>(
+            let orphans = sqlx::query_as::<_, OrphanedTaskRow>(concat!(
                 "SELECT task_id, task_def_name, workflow_instance_id, domain FROM task \
-                 WHERE status = 'SCHEDULED' AND enqueue_at IS NULL \
-                   AND task_type NOT IN ('FORK','FORK_JOIN','JOIN','DECISION','SWITCH','SUB_WORKFLOW','DO_WHILE','TERMINATE','SET_VARIABLE','WAIT','LAMBDA','INLINE','EVENT','MAP','WAIT_FOR_SIGNAL','DYNAMIC','DYNAMIC_FORK_JOIN','FORK_JOIN_DYNAMIC') \
-                   AND scheduled_time < NOW() - INTERVAL '30 seconds'",
-            )
+                     WHERE status = 'SCHEDULED' AND enqueue_at IS NULL AND task_type NOT IN ",
+                super::system_task_types!(),
+                " AND scheduled_time < NOW() - INTERVAL '30 seconds'"
+            ))
             .fetch_all(shard)
             .await
             .map_err(|e| {
@@ -39,7 +67,7 @@ impl WorkflowEngine {
                         .await?;
                     let queue_name =
                         super::queue_name_for(&orphan.task_def_name, orphan.domain.as_deref());
-                    match self.queue.enqueue(&queue_name, &orphan.task_id).await {
+                    match self.enqueue_task(&queue_name, &orphan.task_id).await {
                         Ok(_) => {
                             // Bump scheduled_time so this orphan isn't re-queued next cycle
                             let _ = sqlx::query(
@@ -62,23 +90,10 @@ impl WorkflowEngine {
                 }
             }
 
+            recovered += self.take_over_agent_tasks(shard).await?;
+
             // 2. Time out stale IN_PROGRESS *worker* tasks and collect affected workflows
-            let now = Utc::now();
-            let timed_out: Vec<(String, String)> = sqlx::query_as(
-                "UPDATE task SET status = 'TIMED_OUT', end_time = $1, update_time = $1, \
-                 reason_for_incompletion = 'Task timed out (sweep)' \
-                 WHERE status = 'IN_PROGRESS' \
-                   AND task_type NOT IN ('FORK','FORK_JOIN','JOIN','DECISION','SWITCH','SUB_WORKFLOW','DO_WHILE','TERMINATE','SET_VARIABLE','WAIT','LAMBDA','INLINE','EVENT','MAP','WAIT_FOR_SIGNAL','DYNAMIC','DYNAMIC_FORK_JOIN','FORK_JOIN_DYNAMIC') \
-                   AND start_time < NOW() - INTERVAL '10 minutes' \
-                 RETURNING task_id, workflow_instance_id",
-            )
-            .bind(now)
-            .fetch_all(shard)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "DB error timing out stale IN_PROGRESS tasks");
-                EngineError::Database(e.to_string())
-            })?;
+            let timed_out = self.time_out_tasks(shard).await?;
 
             if !timed_out.is_empty() {
                 tracing::error!(count = timed_out.len(), "Timed out stale IN_PROGRESS tasks");
@@ -136,7 +151,7 @@ impl WorkflowEngine {
             //    row was created, or because all tasks completed but
             //    advance_workflow was never triggered.
             let stuck_workflows: Vec<(String,)> = sqlx::query_as(
-                "SELECT w.workflow_id FROM workflow w \
+                "WITH stuck AS MATERIALIZED (SELECT w.workflow_id, w.workflow_def FROM workflow w \
                  WHERE w.status = 'RUNNING' \
                    AND w.update_time < NOW() - INTERVAL '30 seconds' \
                    AND NOT EXISTS ( \
@@ -144,7 +159,9 @@ impl WorkflowEngine {
                      WHERE t.workflow_instance_id = w.workflow_id \
                        AND t.status IN ('SCHEDULED','IN_PROGRESS') \
                        AND t.task_type NOT IN ('JOIN', 'DO_WHILE') \
-                   )",
+                   )) \
+                 SELECT workflow_id FROM stuck \
+                 WHERE workflow_def->'metadata'->'tracked_externally' IS NULL",
             )
             .fetch_all(shard)
             .await
@@ -244,6 +261,58 @@ impl WorkflowEngine {
         }
 
         Ok(recovered)
+    }
+
+    /// End the worker tasks that ran longer than their definition allows: without
+    /// an update for `responseTimeoutSeconds`, or longer than `timeoutSeconds` in
+    /// all. Returns the tasks and their workflows.
+    async fn time_out_tasks(
+        &self,
+        shard: &crate::store::postgres::DbPool,
+    ) -> Result<Vec<(String, String)>, EngineError> {
+        let db_err = |e: sqlx::Error| {
+            tracing::error!(error = %e, "DB error timing out stale IN_PROGRESS tasks");
+            EngineError::Database(e.to_string())
+        };
+        let names: Vec<String> = sqlx::query_scalar(concat!(
+            "SELECT DISTINCT task_def_name FROM task WHERE status = 'IN_PROGRESS' AND task_type NOT IN ",
+            super::system_task_types!()
+        ))
+        .fetch_all(shard)
+        .await
+        .map_err(db_err)?;
+
+        let mut timed_out = Vec::new();
+        for name in names {
+            let (response, total) = match self.get_task_def(&name).await {
+                Ok(def) => (def.response_timeout_seconds, def.timeout_seconds),
+                Err(EngineError::NotFound(_)) => (DEFAULT_RESPONSE_TIMEOUT_SECS, 0),
+                Err(e) => return Err(e),
+            };
+            if response <= 0 && total <= 0 {
+                continue;
+            }
+            let rows: Vec<(String, String)> = sqlx::query_as(concat!(
+                "UPDATE task SET status = 'TIMED_OUT', end_time = NOW(), update_time = NOW(), \
+                     reason_for_incompletion = CASE WHEN $2 > 0 AND update_time < NOW() - $2 * INTERVAL '1 second' \
+                         THEN 'responseTimeout: ' || $2 || ' exceeded for the task' \
+                         ELSE 'Task timed out after ' || $3 || ' seconds' END \
+                 WHERE status = 'IN_PROGRESS' AND task_def_name = $1 \
+                   AND (($2 > 0 AND update_time < NOW() - $2 * INTERVAL '1 second') \
+                        OR ($3 > 0 AND start_time < NOW() - $3 * INTERVAL '1 second')) \
+                   AND task_type NOT IN ",
+                super::system_task_types!(),
+                " RETURNING task_id, workflow_instance_id"
+            ))
+            .bind(&name)
+            .bind(response)
+            .bind(total)
+            .fetch_all(shard)
+            .await
+            .map_err(db_err)?;
+            timed_out.extend(rows);
+        }
+        Ok(timed_out)
     }
 
     /// Starts a background loop that periodically sweeps for orphaned tasks.

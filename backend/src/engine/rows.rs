@@ -1,6 +1,9 @@
+use std::collections::HashMap;
+
 use chrono::Utc;
 use serde_json::Value;
 
+use super::env_store;
 use crate::models::*;
 
 #[derive(sqlx::FromRow)]
@@ -34,6 +37,7 @@ pub(crate) struct WorkflowRow {
     pub tags: Value,
     pub sla_deadline: Option<chrono::DateTime<Utc>>,
     pub task_to_domain: Value,
+    pub last_retried_time: Option<chrono::DateTime<Utc>>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -65,13 +69,37 @@ pub(crate) struct TaskRow {
     pub retried_task_id: Option<String>,
 }
 
+/// Conductor gives the name of a worker task as its type.
+pub(crate) fn visible_type(task_type: String, name: &str) -> String {
+    if task_type == "SIMPLE" {
+        name.to_string()
+    } else {
+        task_type
+    }
+}
+
+/// Conductor gives the type of these tasks as their name.
+fn visible_name(task_type: &str, name: String) -> String {
+    match task_type {
+        "FORK"
+        | "JOIN"
+        | "SWITCH"
+        | "LLM_CHAT_COMPLETE"
+        | "CALL_MCP_TOOL"
+        | "LIST_MCP_TOOLS"
+        | "LIST_API_TOOLS"
+        | "PLANNER_CONTEXT_FETCH" => task_type.to_string(),
+        _ => name,
+    }
+}
+
 impl From<TaskRow> for TaskResult {
     fn from(r: TaskRow) -> Self {
         TaskResult {
             task_id: r.task_id.clone(),
             workflow_instance_id: r.workflow_instance_id,
-            task_type: r.task_type,
-            task_def_name: r.task_def_name,
+            task_def_name: visible_name(&r.task_type, r.task_def_name.clone()),
+            task_type: visible_type(r.task_type, &r.task_def_name),
             reference_task_name: r.reference_task_name,
             status: serde_json::from_value(Value::String(r.status))
                 .unwrap_or(TaskStatus::Scheduled),
@@ -125,12 +153,19 @@ pub(crate) struct TaskSummaryRow {
     pub workflow_instance_id: String,
     pub task_type: String,
     pub task_def_name: String,
-    pub reference_task_name: String,
     pub status: String,
     pub scheduled_time: chrono::DateTime<Utc>,
     pub start_time: Option<chrono::DateTime<Utc>>,
     pub end_time: Option<chrono::DateTime<Utc>>,
     pub update_time: chrono::DateTime<Utc>,
+    pub input: Option<String>,
+    pub output: Option<String>,
+    pub reason_for_incompletion: Option<String>,
+    pub domain: Option<String>,
+    pub workflow_name: String,
+    pub correlation_id: Option<String>,
+    pub workflow_priority: i32,
+    pub sort_key: Value,
 }
 
 #[derive(sqlx::FromRow)]
@@ -148,6 +183,7 @@ pub(crate) struct ConfigRow {
 
 #[derive(sqlx::FromRow)]
 pub(crate) struct WorkflowSummaryRow {
+    pub classifier: String,
     pub workflow_id: String,
     pub workflow_name: String,
     pub workflow_version: i32,
@@ -159,36 +195,52 @@ pub(crate) struct WorkflowSummaryRow {
     pub correlation_id: Option<String>,
     pub priority: i32,
     pub parent_workflow_id: Option<String>,
+    pub update_time: chrono::DateTime<Utc>,
+    pub created_by: Option<String>,
+    pub reason_for_incompletion: Option<String>,
+    pub task_to_domain: sqlx::types::Json<std::collections::HashMap<String, String>>,
+    pub failed_references: Vec<String>,
+    pub failed_names: Vec<String>,
+    pub sort_key: Value,
 }
 
-impl From<WorkflowSummaryRow> for WorkflowSummary {
-    fn from(r: WorkflowSummaryRow) -> Self {
-        WorkflowSummary {
-            workflow_id: r.workflow_id,
-            workflow_type: r.workflow_name,
-            version: r.workflow_version,
-            status: serde_json::from_value(Value::String(r.status))
-                .unwrap_or(WorkflowStatus::Running),
-            start_time: Some(r.start_time.timestamp_millis().to_string()),
-            end_time: r.end_time.map(|t| t.timestamp_millis().to_string()),
-            input: r.input,
-            output: r.output,
-            correlation_id: r.correlation_id,
-            priority: r.priority,
-            parent_workflow_id: r.parent_workflow_id,
-            update_time: None,
-            reason_for_incompletion: None,
-            execution_time: None,
-            event: None,
-            failed_reference_task_names: None,
-            external_input_payload_storage_path: None,
-            external_output_payload_storage_path: None,
-            failed_task_names: vec![],
-            created_by: None,
-            task_to_domain: None,
-            idempotency_key: None,
-            output_size: None,
-            input_size: None,
-        }
+/// Under this name, `env_vars` of a task keeps the names of the secrets that its worker gets.
+const RUNTIME_NAMES: &str = "conductor.runtimeMetadata";
+
+/// What to keep with a task for the worker that will get it. Secrets only by name.
+pub(crate) fn env_of_worker(def: &TaskDef) -> Option<Value> {
+    if def.runtime_metadata.is_empty() {
+        return def.env_vars.clone();
     }
+    let mut env = def
+        .env_vars
+        .clone()
+        .filter(Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    env[RUNTIME_NAMES] = def.runtime_metadata.clone().into();
+    Some(env)
+}
+
+/// Split what [`env_of_worker`] made, and look up the secrets.
+pub(crate) fn split_env(env: Option<Value>) -> (Option<Value>, Option<HashMap<String, String>>) {
+    let Some(Value::Object(mut env)) = env else {
+        return (env, None);
+    };
+    let Some(names) = env.remove(RUNTIME_NAMES) else {
+        return (Some(Value::Object(env)), None);
+    };
+    let names = names
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let known = names.filter_map(|name| {
+        let value = env_store::get(env_store::SECRET_PREFIX, name).or_else(|| env_store::get(env_store::ENV_PREFIX, name));
+        if value.is_none() {
+            tracing::warn!(name = %name, "A task needs a secret or environment variable that is not set");
+        }
+        Some((name.to_string(), value?))
+    });
+    let known = known.collect();
+    ((!env.is_empty()).then_some(Value::Object(env)), Some(known))
 }

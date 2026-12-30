@@ -28,7 +28,7 @@ Unit tests run inside the same binary (via `#[cfg(test)]` modules), giving them 
 
 ### What's Covered
 
-~110 unit tests in `src/engine/tests.rs` and `src/engine/shard.rs`:
+About 240 unit tests, most of them in `src/engine/tests.rs`:
 
 - **Task status helpers** — `is_task_terminal`, `is_task_successful`, `is_task_failed`
 - **Status display** — `TaskStatus::Display`, `WorkflowStatus::Display` round-trips
@@ -59,7 +59,11 @@ throwaway database. Run it with Node; the header of the file has the command.
 
 `backend/tests/poll_timeout_live.mjs` checks that no task is lost when it arrives just as a poll gives up waiting.
 
-`backend/tests/api_live.mjs` checks REST endpoints the same way as Conductor OSS answers them.
+`backend/tests/api_live.mjs` checks REST endpoints the same way as Conductor OSS answers them: definitions,
+restart, retry and rerun, refused requests, search, schemas and schedules.
+
+`backend/tests/agents_live.mjs` checks agents. It stands in for the model itself, so it needs no key; its header tells how to
+start the server for it.
 
 `backend/tests/system_tasks_live.mjs` checks `SWITCH`, `INLINE` and `DO_WHILE`. Conductor OSS passes it as well, so it
 also shows whether both behave the same.
@@ -284,7 +288,7 @@ cargo mutants --in-place --output mutants.out   # save report
 
 | Path                          | Purpose                                    |
 |-------------------------------|--------------------------------------------|
-| `src/engine/tests.rs`         | ~110 unit tests for engine logic           |
+| `src/engine/tests.rs`         | Unit tests for engine logic                |
 | `src/engine/shard.rs`         | Shard routing unit tests (`#[cfg(test)]`)  |
 | `tests/integration.rs`        | 5 testcontainers integration tests         |
 | `benches/workflow_bench.rs`   | Criterion benchmarks (3 bench functions)   |

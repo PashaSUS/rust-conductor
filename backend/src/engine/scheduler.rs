@@ -2,8 +2,9 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Duration, Utc};
 use chrono_tz::Tz;
-use croner::Cron;
-use serde_json::Value;
+use croner::parser::{CronParser, Seconds};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::WorkflowEngine;
@@ -12,25 +13,125 @@ use crate::models::*;
 
 /// Longest sleep between checks, so new or edited schedules are noticed quickly.
 const MAX_IDLE_MS: i64 = 5_000;
+/// Time between removals of old records.
+const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 /// Wait before retrying a schedule whose workflow could not be started.
 const RETRY_SECS: i64 = 60;
 
 /// Row type for scheduled_workflow queries.
 #[derive(sqlx::FromRow)]
-struct ScheduledRow {
-    schedule_id: String,
+pub(crate) struct ScheduledRow {
+    pub(crate) schedule_id: String,
     name: String,
-    cron_expression: String,
+    pub(crate) cron_expression: String,
     run_at: Option<DateTime<Utc>>,
-    timezone: String,
+    pub(crate) timezone: String,
     misfire_grace_seconds: Option<i64>,
-    workflow_name: String,
-    workflow_version: i32,
-    workflow_input: Value,
-    enabled: bool,
+    pub(crate) workflow_name: String,
+    pub(crate) workflow_version: i32,
+    pub(crate) workflow_input: Value,
+    pub(crate) enabled: bool,
     last_run_at: Option<DateTime<Utc>>,
     next_run_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
+    /// Set on schedules saved through Conductor's API: what only that API has.
+    pub(crate) definition: Option<sqlx::types::Json<ScheduleDetails>>,
+    pub(crate) paused_reason: Option<String>,
+    pub(crate) created_on: DateTime<Utc>,
+}
+
+/// The parts of a Conductor `WorkflowSchedule` without a column of their own.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct ScheduleDetails {
+    pub cron_schedules: Vec<CronSchedule>,
+    pub run_catchup_schedule_instances: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_start_time: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_end_time: Option<i64>,
+    pub start_workflow_request: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub created_by: String,
+    pub updated_by: String,
+    pub updated_time: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct CronSchedule {
+    pub cron_expression: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zone_id: Option<String>,
+}
+
+/// When a schedule runs: at every time of any of its crons, between two bounds.
+pub(crate) struct Timing<'a> {
+    crons: Vec<(&'a str, &'a str)>,
+    from: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+}
+
+impl Timing<'_> {
+    /// The first run after `after`, or `None` when the schedule is over.
+    pub(crate) fn next(&self, after: DateTime<Utc>) -> Result<Option<DateTime<Utc>>, EngineError> {
+        // A run at the start itself counts.
+        let after = match self.from {
+            Some(from) => after.max(from - Duration::milliseconds(1)),
+            None => after,
+        };
+        let mut first: Option<DateTime<Utc>> = None;
+        for (cron, zone) in &self.crons {
+            let next = next_cron_run(cron, zone, after)?;
+            first = Some(first.map_or(next, |f| f.min(next)));
+        }
+        Ok(first.filter(|next| self.until.is_none_or(|until| *next <= until)))
+    }
+}
+
+impl ScheduledRow {
+    fn timing(&self) -> Timing<'_> {
+        timing(
+            &self.cron_expression,
+            &self.timezone,
+            self.definition.as_deref(),
+        )
+    }
+
+    /// The cron expressions with their time zones, for the workflow's input.
+    fn describe_crons(&self) -> String {
+        let crons = self.timing().crons;
+        let crons: Vec<String> = crons.iter().map(|(c, z)| format!("{c} {z}")).collect();
+        crons.join(", ")
+    }
+}
+
+pub(crate) fn timing_of_millis(ms: Option<i64>) -> Option<DateTime<Utc>> {
+    ms.filter(|ms| *ms > 0)
+        .and_then(DateTime::<Utc>::from_timestamp_millis)
+}
+
+pub(crate) fn timing<'a>(
+    cron: &'a str,
+    zone: &'a str,
+    details: Option<&'a ScheduleDetails>,
+) -> Timing<'a> {
+    let mut crons = vec![];
+    if !cron.trim().is_empty() {
+        crons.push((cron, zone));
+    }
+    if let Some(details) = details {
+        crons.extend(details.cron_schedules.iter().map(|c| {
+            let own = c.zone_id.as_deref().filter(|z| !z.trim().is_empty());
+            (c.cron_expression.as_str(), own.unwrap_or(zone))
+        }));
+    }
+    Timing {
+        crons,
+        from: timing_of_millis(details.and_then(|d| d.schedule_start_time)),
+        until: timing_of_millis(details.and_then(|d| d.schedule_end_time)),
+    }
 }
 
 impl From<ScheduledRow> for ScheduledWorkflow {
@@ -57,25 +158,41 @@ fn db_error(e: sqlx::Error) -> EngineError {
     EngineError::Database(e.to_string())
 }
 
-/// Next occurrence of a 5-field cron expression strictly after `after`.
-fn next_cron_run(
+/// Next time of a cron expression strictly after `after`.
+///
+/// With five fields it is a standard cron expression. With six, the first is for
+/// seconds and, as in Conductor, a day must match both the day of the month and
+/// the day of the week.
+pub(crate) fn next_cron_run(
     expression: &str,
     timezone: &str,
     after: DateTime<Utc>,
 ) -> Result<DateTime<Utc>, EngineError> {
-    if expression.split_whitespace().count() != 5 {
-        return Err(EngineError::InvalidInput(format!(
-            "Invalid cron expression (need 5 fields): {expression}"
-        )));
-    }
+    let invalid = |why: &str| {
+        EngineError::InvalidInput(format!("Invalid cron expression '{expression}': {why}"))
+    };
+    let fields: Vec<&str> = expression.split_whitespace().collect();
+    let with_seconds = match fields.len() {
+        5 => false,
+        6 => true,
+        _ => return Err(invalid("need 5 or 6 fields")),
+    };
     let tz = Tz::from_str(timezone)
         .map_err(|_| EngineError::InvalidInput(format!("Unknown timezone: {timezone}")))?;
-    Cron::from_str(expression)
+    // `?` means "any" in the two day fields.
+    let fields: Vec<&str> = fields
+        .iter()
+        .map(|field| if *field == "?" { "*" } else { field })
+        .collect();
+    CronParser::builder()
+        .seconds(Seconds::Optional)
+        .dom_and_dow(with_seconds)
+        .sloppy_ranges(with_seconds)
+        .build()
+        .parse(&fields.join(" "))
         .and_then(|cron| cron.find_next_occurrence(&after.with_timezone(&tz), false))
         .map(|next| next.with_timezone(&Utc))
-        .map_err(|e| {
-            EngineError::InvalidInput(format!("Invalid cron expression '{expression}': {e}"))
-        })
+        .map_err(|e| invalid(&e.to_string()))
 }
 
 /// The id of the workflow for one occurrence. Deriving it makes starting the same
@@ -86,6 +203,18 @@ fn occurrence_id(schedule_id: &str, scheduled: DateTime<Utc>) -> String {
         scheduled.timestamp_millis()
     );
     Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes()).to_string()
+}
+
+/// The request of a Conductor schedule. It names the workflow to start.
+pub(crate) fn start_request(request: &Value) -> Result<StartWorkflowRequest, EngineError> {
+    let request: StartWorkflowRequest = serde_json::from_value(request.clone())
+        .map_err(|e| EngineError::InvalidInput(format!("Invalid startWorkflowRequest: {e}")))?;
+    if request.name.trim().is_empty() && request.workflow_def.is_none() {
+        return Err(EngineError::InvalidInput(
+            "startWorkflowRequest needs the name of a workflow".into(),
+        ));
+    }
+    Ok(request)
 }
 
 fn too_late(scheduled: DateTime<Utc>, now: DateTime<Utc>, grace_seconds: Option<i64>) -> bool {
@@ -150,7 +279,7 @@ impl WorkflowEngine {
                 name = $2, cron_expression = $3, timezone = $4, workflow_name = $5,
                 workflow_version = $6, workflow_input = $7, enabled = $8,
                 next_run_at = $9, run_at = $10, misfire_grace_seconds = $11,
-                retry_at = NULL, last_error = NULL, updated_on = NOW()",
+                retry_at = NULL, last_error = NULL, updated_on = NOW(), definition = NULL, paused_reason = NULL",
         )
         .bind(&id)
         .bind(&sched.name)
@@ -166,6 +295,7 @@ impl WorkflowEngine {
         .execute(self.shards.primary())
         .await
         .map_err(db_error)?;
+        self.schedule_changed.notify_one();
 
         self.get_schedule(&id).await
     }
@@ -214,17 +344,34 @@ impl WorkflowEngine {
         schedule_id: &str,
         enabled: bool,
     ) -> Result<(), EngineError> {
-        let sched = self.get_schedule(schedule_id).await?;
-        let mut next_run = sched
-            .next_run_at
-            .and_then(DateTime::<Utc>::from_timestamp_millis);
+        let sched = self
+            .find_schedule(schedule_id)
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("Schedule not found: {schedule_id}")))?;
+        self.set_schedule_enabled(&sched, enabled, None).await
+    }
+
+    pub(crate) async fn find_schedule(
+        &self,
+        schedule_id: &str,
+    ) -> Result<Option<ScheduledRow>, EngineError> {
+        sqlx::query_as("SELECT * FROM scheduled_workflow WHERE schedule_id = $1")
+            .bind(schedule_id)
+            .fetch_optional(self.shards.primary())
+            .await
+            .map_err(db_error)
+    }
+
+    pub(crate) async fn set_schedule_enabled(
+        &self,
+        sched: &ScheduledRow,
+        enabled: bool,
+        reason: Option<&str>,
+    ) -> Result<(), EngineError> {
+        let mut next_run = sched.next_run_at;
         if enabled && !sched.enabled {
             if sched.run_at.is_none() {
-                next_run = Some(next_cron_run(
-                    &sched.cron_expression,
-                    &sched.timezone,
-                    Utc::now(),
-                )?);
+                next_run = sched.timing().next(Utc::now())?;
             } else if next_run.is_none() {
                 return Err(EngineError::InvalidState(
                     "This one-time schedule has finished. Set a new runAt to use it again".into(),
@@ -232,14 +379,16 @@ impl WorkflowEngine {
             }
         }
         sqlx::query(
-            "UPDATE scheduled_workflow SET enabled = $2, next_run_at = $3, retry_at = NULL, updated_on = NOW() WHERE schedule_id = $1",
+            "UPDATE scheduled_workflow SET enabled = $2, next_run_at = $3, retry_at = NULL, paused_reason = $4, updated_on = NOW() WHERE schedule_id = $1",
         )
-        .bind(schedule_id)
+        .bind(&sched.schedule_id)
         .bind(enabled)
         .bind(next_run)
+        .bind(reason)
         .execute(self.shards.primary())
         .await
         .map_err(db_error)?;
+        self.schedule_changed.notify_one();
         Ok(())
     }
 
@@ -260,6 +409,7 @@ impl WorkflowEngine {
         let due: Option<ScheduledRow> = sqlx::query_as(
             "SELECT * FROM scheduled_workflow
              WHERE enabled = TRUE AND next_run_at <= NOW() AND (retry_at IS NULL OR retry_at <= NOW())
+               AND NOT EXISTS (SELECT 1 FROM config WHERE key = 'schedulerPaused' AND value = 'true'::jsonb)
              ORDER BY next_run_at LIMIT 1 FOR UPDATE SKIP LOCKED",
         )
         .fetch_optional(&mut *tx)
@@ -277,7 +427,12 @@ impl WorkflowEngine {
         let next = if one_time {
             Ok(None)
         } else {
-            next_cron_run(&sched.cron_expression, &sched.timezone, now).map(Some)
+            // Runs that were missed are made up for only when asked to.
+            let catch_up = sched
+                .definition
+                .as_ref()
+                .is_some_and(|d| d.run_catchup_schedule_instances);
+            sched.timing().next(if catch_up { scheduled } else { now })
         };
 
         let mut ran = false;
@@ -288,7 +443,7 @@ impl WorkflowEngine {
                 "Skipped the run planned for {}: too late to start",
                 scheduled.to_rfc3339()
             ));
-        } else if let Err(e) = self.start_scheduled(&sched, scheduled).await {
+        } else if let Err(e) = self.start_scheduled(&sched, scheduled, now, &mut tx).await {
             // Keep this occurrence and try again, unless the next one comes first.
             let retry = now + Duration::seconds(RETRY_SECS);
             if one_time || matches!(&next, Ok(Some(next)) if retry < *next) {
@@ -314,7 +469,7 @@ impl WorkflowEngine {
             "UPDATE scheduled_workflow SET
                 last_run_at = CASE WHEN $2 THEN $3 ELSE last_run_at END,
                 next_run_at = $4, retry_at = $5, last_error = $6,
-                enabled = $4 IS NOT NULL, updated_on = NOW()
+                enabled = $4 IS NOT NULL OR definition IS NOT NULL, updated_on = NOW()
              WHERE schedule_id = $1",
         )
         .bind(&sched.schedule_id)
@@ -330,39 +485,74 @@ impl WorkflowEngine {
         Ok(Some(ran))
     }
 
+    /// Start the workflow for one occurrence and record the attempt.
     async fn start_scheduled(
         &self,
         sched: &ScheduledRow,
         scheduled: DateTime<Utc>,
+        now: DateTime<Utc>,
+        tx: &mut sqlx::PgTransaction<'_>,
     ) -> Result<(), EngineError> {
-        let mut input = sched.workflow_input.clone();
-        if let Some(fields) = input.as_object_mut() {
-            fields.insert(
-                "_schedule".into(),
-                serde_json::json!({
-                    "scheduleId": sched.schedule_id,
-                    "scheduledTime": scheduled.timestamp_millis(),
+        let workflow_id = occurrence_id(&sched.schedule_id, scheduled);
+        // A repeated attempt updates the record of the first.
+        let execution_id = occurrence_id(&format!("{}/execution", sched.schedule_id), scheduled);
+        let (planned_ms, now_ms) = (scheduled.timestamp_millis(), now.timestamp_millis());
+
+        let (mut req, extra) = match &sched.definition {
+            Some(details) => (
+                start_request(&details.start_workflow_request)?,
+                json!({
+                    "_startedByScheduler": sched.name,
+                    "_scheduledTime": planned_ms,
+                    "_executedTime": now_ms,
+                    "_executionId": execution_id,
+                    "_schedulerCron": sched.describe_crons(),
                 }),
-            );
-        }
-        let req = StartWorkflowRequest {
-            name: sched.workflow_name.clone(),
-            version: sched.workflow_version,
-            input,
-            correlation_id: Some(format!("schedule:{}", sched.schedule_id)),
-            priority: 0,
-            task_to_domain: Default::default(),
-            workflow_def: None,
-            external_input_payload_storage_path: None,
-            created_by: Some(format!("scheduler:{}", sched.name)),
-            idempotency_key: None,
-            idempotency_strategy: None,
-            tags: vec![],
-            parent_workflow_id: None,
-            parent_workflow_task_id: None,
+            ),
+            None => (
+                StartWorkflowRequest {
+                    name: sched.workflow_name.clone(),
+                    version: sched.workflow_version,
+                    input: sched.workflow_input.clone(),
+                    correlation_id: Some(format!("schedule:{}", sched.schedule_id)),
+                    created_by: Some(format!("scheduler:{}", sched.name)),
+                    ..Default::default()
+                },
+                json!({ "_schedule": { "scheduleId": sched.schedule_id, "scheduledTime": planned_ms } }),
+            ),
         };
-        let id = occurrence_id(&sched.schedule_id, scheduled);
-        let workflow_id = self.start_workflow_with_id(&req, id).await?;
+        let shown = json!({
+            "name": req.name, "version": req.version, "input": req.input, "priority": req.priority,
+            "correlationId": req.correlation_id, "taskToDomain": req.task_to_domain,
+        });
+        if req.input.is_null() {
+            req.input = json!({});
+        }
+        if let (Value::Object(input), Value::Object(extra)) = (&mut req.input, extra) {
+            input.extend(extra);
+        }
+
+        let started = self.start_workflow_with_id(&req, workflow_id.clone()).await;
+        sqlx::query(
+            "INSERT INTO schedule_execution (execution_id, schedule_name, scheduled_time, execution_time, \
+                 workflow_name, workflow_id, state, reason, zone_id, start_workflow_request) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             ON CONFLICT (execution_id) DO UPDATE SET execution_time = $4, workflow_id = $6, state = $7, reason = $8",
+        )
+        .bind(&execution_id)
+        .bind(&sched.name)
+        .bind(scheduled)
+        .bind(now)
+        .bind(&req.name)
+        .bind(started.is_ok().then_some(&workflow_id))
+        .bind(if started.is_ok() { "EXECUTED" } else { "FAILED" })
+        .bind(started.as_ref().err().map(ToString::to_string))
+        .bind(&sched.timezone)
+        .bind(&shown)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+        started?;
         tracing::info!(
             schedule_id = %sched.schedule_id,
             workflow_id = %workflow_id,
@@ -372,25 +562,46 @@ impl WorkflowEngine {
         Ok(())
     }
 
+    /// Forget old executions and uploaded payloads.
+    async fn prune_records(&self) -> Result<(), EngineError> {
+        sqlx::query(
+            "DELETE FROM schedule_execution WHERE execution_time < NOW() - INTERVAL '7 days'",
+        )
+        .execute(self.shards.primary())
+        .await
+        .map_err(db_error)?;
+        self.prune_payloads().await
+    }
+
     /// Background loop that sleeps until the next schedule is due.
     pub fn start_scheduler(engine: std::sync::Arc<Self>) {
         tokio::spawn(async move {
+            let mut pruned: Option<std::time::Instant> = None;
             loop {
+                if pruned.is_none_or(|at| at.elapsed() > PRUNE_INTERVAL) {
+                    pruned = Some(std::time::Instant::now());
+                    if let Err(e) = engine.prune_records().await {
+                        tracing::error!(error = %e, "Could not remove old schedule records");
+                    }
+                }
                 if let Err(e) = engine.run_due_schedules().await {
                     tracing::error!(error = %e, "Scheduler check failed");
                 }
                 let next: Result<Option<DateTime<Utc>>, _> = sqlx::query_scalar(
-                    "SELECT MIN(GREATEST(next_run_at, retry_at)) FROM scheduled_workflow WHERE enabled = TRUE",
+                    "SELECT MIN(GREATEST(next_run_at, retry_at)) FROM scheduled_workflow WHERE enabled = TRUE \
+                       AND NOT EXISTS (SELECT 1 FROM config WHERE key = 'schedulerPaused' AND value = 'true'::jsonb)",
                 )
                 .fetch_one(engine.shards.primary())
                 .await;
                 let wait = match next {
                     Ok(Some(next)) => (next - Utc::now())
                         .num_milliseconds()
-                        .clamp(100, MAX_IDLE_MS),
+                        .clamp(20, MAX_IDLE_MS),
                     _ => MAX_IDLE_MS,
                 };
-                tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
+                let wait = std::time::Duration::from_millis(wait as u64);
+                // A change made on this replica counts at once, on others after a while.
+                let _ = tokio::time::timeout(wait, engine.schedule_changed.notified()).await;
             }
         });
     }
@@ -447,6 +658,46 @@ mod tests {
         );
     }
 
+    /// Every expected time is what Conductor's `nextFewSchedules` answers.
+    #[test]
+    fn six_fields_work_as_in_conductor() {
+        let from = "2030-03-17T17:46:40Z"; // a Sunday
+        for (cron, expected) in [
+            ("0 0 0 ? * 2", 1900108800),
+            ("0 0 0 * * MON", 1900022400),
+            ("0 0 0 * * 0", 1900540800),
+            ("0 0 0 1 * 2", 1917043200),
+            ("0 0 0 L * ?", 1901145600),
+            ("0 0/15 * * * ?", 1900000800),
+        ] {
+            assert_eq!(next(cron, "UTC", from).timestamp(), expected, "{cron}");
+        }
+        assert_eq!(
+            next("*/20 * * * * *", "UTC", "2027-01-01T00:00:05Z"),
+            at("2027-01-01T00:00:20Z")
+        );
+    }
+
+    #[test]
+    fn several_crons_and_bounds_are_combined() {
+        let details = ScheduleDetails {
+            cron_schedules: vec![CronSchedule {
+                cron_expression: "0 0 3 * * *".into(),
+                zone_id: Some("Europe/Belgrade".into()),
+            }],
+            schedule_start_time: Some(at("2027-01-05T05:00:00Z").timestamp_millis()),
+            schedule_end_time: Some(at("2027-01-06T02:00:00Z").timestamp_millis()),
+            ..Default::default()
+        };
+        let timing = timing("0 0 5 * * *", "UTC", Some(&details));
+        // The start itself counts, then the earliest of both, then it is over.
+        let first = timing.next(at("2027-01-01T00:00:00Z")).unwrap().unwrap();
+        assert_eq!(first, at("2027-01-05T05:00:00Z"));
+        let second = timing.next(first).unwrap().unwrap();
+        assert_eq!(second, at("2027-01-06T02:00:00Z"));
+        assert_eq!(timing.next(second).unwrap(), None);
+    }
+
     #[test]
     fn the_occurrence_itself_is_excluded() {
         let run = next("0 0 * * *", "UTC", "2027-01-01T00:00:00Z");
@@ -457,7 +708,8 @@ mod tests {
     fn rejects_bad_expressions_and_timezones() {
         for (cron, tz) in [
             ("* * * *", "UTC"),
-            ("* * * * * *", "UTC"),
+            ("* * * * * * *", "UTC"),
+            ("61 * * * * *", "UTC"),
             ("abc 0 * * *", "UTC"),
             ("*/0 * * * *", "UTC"),
             ("61 * * * *", "UTC"),

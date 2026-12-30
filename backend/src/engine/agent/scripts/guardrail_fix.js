@@ -1,0 +1,1 @@
+(function() { return {result: $.fixed_output}; })()

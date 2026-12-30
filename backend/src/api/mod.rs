@@ -1,12 +1,18 @@
 pub mod admin;
+pub mod agent;
 pub mod bulk;
 pub mod event;
+pub mod external;
+pub mod files;
 #[cfg(feature = "graphql")]
 pub mod graphql;
 pub mod metadata;
 pub mod proxy;
 pub mod rate_limit;
 pub mod schedule;
+pub mod scheduler;
+pub mod schemas;
+pub mod secrets;
 #[cfg(feature = "sse")]
 pub mod sse;
 pub mod tasks;
@@ -26,10 +32,16 @@ fn plain_text(body: impl ToString) -> actix_web::HttpResponse {
         .body(body.to_string())
 }
 
+/// An error in Conductor's format, for answers that no `EngineError` has.
+fn error(status: actix_web::http::StatusCode, message: &str) -> actix_web::HttpResponse {
+    actix_web::HttpResponse::build(status).json(crate::engine::error_body(status, message))
+}
+
 pub fn configure(cfg: &mut web::ServiceConfig) {
     cfg.service(
         web::scope("/api")
             .route("/health", web::get().to(health))
+            .configure(agent::configure)
             .configure(metadata::configure)
             .configure(proxy::configure)
             .configure(bulk::configure)
@@ -38,6 +50,11 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             .configure(event::configure)
             .configure(admin::configure)
             .configure(schedule::configure)
+            .configure(scheduler::configure)
+            .configure(schemas::configure)
+            .configure(secrets::configure)
+            .configure(files::configure)
+            .configure(external::configure)
             .configure(|_c| {
                 #[cfg(feature = "graphql")]
                 graphql::configure(_c);
@@ -53,6 +70,32 @@ pub fn configure(cfg: &mut web::ServiceConfig) {
             }),
     )
     .route("/health", web::get().to(health));
+}
+
+/// A list in a request body. Like Conductor, it takes a single item without the
+/// brackets as well.
+pub(crate) struct OneOrMany<T>(pub Vec<T>);
+
+impl<T> std::ops::Deref for OneOrMany<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        &self.0
+    }
+}
+
+impl<'de, T: serde::de::DeserializeOwned> serde::Deserialize<'de> for OneOrMany<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let items = match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::Array(items) => items,
+            item => vec![item],
+        };
+        items
+            .into_iter()
+            .map(serde_json::from_value)
+            .collect::<Result<_, _>>()
+            .map(Self)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 async fn health(engine: web::Data<WorkflowEngine>) -> actix_web::HttpResponse {

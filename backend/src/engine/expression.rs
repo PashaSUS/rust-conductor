@@ -10,65 +10,113 @@ use crate::models::common::{CompareOp, ConditionNode};
 
 // ── Template expression resolution ──────────────────────────────────────────
 
-/// Recursively resolve `${...}` template expressions in a JSON value.
+/// Replace every `${...}` in `template`. `context` maps "workflow" and every task
+/// reference name to the fields expressions can read, such as
+/// `${workflow.input.list[0]}`, `${workflow.variables.x}` or `${ref.output.y}`.
 ///
-/// Supported expressions:
-///   ${workflow.input.field.path}  — value from the workflow input
-///   ${workflow.workflowId}        — the workflow's ID
-///   ${refName.output.field.path}  — output of a completed task by reference name
+/// As in Conductor, an expression that matches nothing becomes `null` (the text
+/// "null" inside a longer string). References to secrets stay as they are.
+pub(crate) fn resolve(template: &Value, context: &Value) -> Value {
+    substitute(template, &|expression| {
+        let expression = expression.trim();
+        // The task id is not known yet, and secrets are filled in at the last moment.
+        if expression == "CPEWF_TASK_ID" || expression.starts_with("workflow.secrets.") {
+            return None;
+        }
+        if let Some(name) = expression.strip_prefix("workflow.env.") {
+            let value = super::env_store::get(super::env_store::ENV_PREFIX, name);
+            return Some(value.map_or(Value::Null, Value::String));
+        }
+        Some(navigate_json(context, &path_of(expression)).unwrap_or(Value::Null))
+    })
+}
+
+/// `ref.output.list[0].name` as steps. `[*]` stands for the whole list.
+fn path_of(expression: &str) -> Vec<&str> {
+    expression
+        .split(['.', '[', ']'])
+        .filter(|step| !step.is_empty() && *step != "*")
+        .collect()
+}
+
+/// Which parts of the context the expressions in `template` read: tasks, and
+/// workflow fields other than the input and id.
+pub(crate) fn needed_context(template: &str) -> (bool, bool) {
+    let (mut tasks, mut workflow) = (false, false);
+    for expression in template.split("${").skip(1) {
+        let expression = expression.split('}').next().unwrap_or("").trim();
+        match path_of(expression).as_slice() {
+            ["CPEWF_TASK_ID"] => {}
+            ["workflow", "input" | "workflowId" | "env" | "secrets", ..] => {}
+            ["workflow", ..] => workflow = true,
+            _ => tasks = true,
+        }
+    }
+    (tasks, workflow)
+}
+
+#[cfg(test)]
+fn context(input: &Value, task_outputs: &HashMap<String, Value>, workflow_id: &str) -> Value {
+    let mut context: serde_json::Map<String, Value> = task_outputs
+        .iter()
+        .map(|(name, output)| (name.clone(), serde_json::json!({ "output": output })))
+        .collect();
+    context.insert(
+        "workflow".into(),
+        serde_json::json!({ "input": input, "workflowId": workflow_id }),
+    );
+    Value::Object(context)
+}
+
+#[cfg(test)]
 pub(crate) fn resolve_value(
-    val: &Value,
-    workflow_input: &Value,
+    template: &Value,
+    input: &Value,
     task_outputs: &HashMap<String, Value>,
     workflow_id: &str,
 ) -> Value {
-    substitute(val, &|expr| {
-        resolve_expression(expr, workflow_input, task_outputs, workflow_id)
-    })
+    resolve(template, &context(input, task_outputs, workflow_id))
 }
 
 #[cfg(test)]
 pub(crate) fn resolve_string_value(
     s: &str,
-    workflow_input: &Value,
+    input: &Value,
     task_outputs: &HashMap<String, Value>,
     workflow_id: &str,
 ) -> Value {
-    substitute_string(s, &|expr| {
-        resolve_expression(expr, workflow_input, task_outputs, workflow_id)
-    })
+    resolve_value(&Value::String(s.into()), input, task_outputs, workflow_id)
 }
 
-/// Evaluate a workflow definition's `outputParameters`. `context` maps
-/// "workflow" and every task reference name to the fields expressions can read.
-///
-/// As in Conductor, an expression that matches nothing (such as a task in a
-/// branch that did not run) becomes `null` (the text "null" inside a longer string).
+#[cfg(test)]
+pub(crate) fn resolve_expression(
+    expression: &str,
+    input: &Value,
+    task_outputs: &HashMap<String, Value>,
+    workflow_id: &str,
+) -> Option<Value> {
+    navigate_json(
+        &context(input, task_outputs, workflow_id),
+        &path_of(expression),
+    )
+}
+
+/// Evaluate a workflow definition's `outputParameters`.
 pub(crate) fn resolve_output_parameters(
     output_parameters: &HashMap<String, Value>,
     context: &Value,
 ) -> Value {
-    let resolve = |val: &Value| {
-        substitute(val, &|expr| {
-            let path: Vec<&str> = expr.trim().split('.').collect();
-            let found = navigate_json(context, &path);
-            if found.is_none() {
-                tracing::warn!(expression = %expr, "Workflow output expression matched nothing, using null");
-            }
-            Some(found.unwrap_or(Value::Null))
-        })
-    };
     Value::Object(
         output_parameters
             .iter()
-            .map(|(name, val)| (name.clone(), resolve(val)))
+            .map(|(name, val)| (name.clone(), resolve(val, context)))
             .collect(),
     )
 }
 
 /// Replace every `${...}` in `val` with what `lookup` returns for it. An
 /// expression for which it returns `None` is left as written.
-fn substitute(val: &Value, lookup: &dyn Fn(&str) -> Option<Value>) -> Value {
+pub(crate) fn substitute(val: &Value, lookup: &dyn Fn(&str) -> Option<Value>) -> Value {
     match val {
         Value::String(s) => substitute_string(s, lookup),
         Value::Object(map) => Value::Object(
@@ -104,6 +152,12 @@ fn substitute_string(s: &str, lookup: &dyn Fn(&str) -> Option<Value>) -> Value {
     while let Some(start) = remaining.find("${") {
         result.push_str(&remaining[..start]);
         let after = &remaining[start + 2..];
+        // `$${x}` stands for the text `${x}`
+        if remaining[..start].ends_with('$') {
+            result.push('{');
+            remaining = after;
+            continue;
+        }
         if let Some(end) = after.find('}') {
             let expr = &after[..end];
             match lookup(expr) {
@@ -124,44 +178,6 @@ fn substitute_string(s: &str, lookup: &dyn Fn(&str) -> Option<Value>) -> Value {
     }
     result.push_str(remaining);
     Value::String(result)
-}
-
-pub(crate) fn resolve_expression(
-    expr: &str,
-    workflow_input: &Value,
-    task_outputs: &HashMap<String, Value>,
-    _workflow_id: &str,
-) -> Option<Value> {
-    let parts: Vec<&str> = expr.split('.').collect();
-    if parts.len() < 2 {
-        return None;
-    }
-
-    if parts[0] == "workflow" {
-        return match parts[1] {
-            "workflowId" => Some(Value::String(_workflow_id.to_string())),
-            "input" => {
-                if parts.len() == 2 {
-                    Some(workflow_input.clone())
-                } else {
-                    navigate_json(workflow_input, &parts[2..])
-                }
-            }
-            _ => None,
-        };
-    }
-
-    // Task reference: refName.output.field.path
-    if parts[1] == "output"
-        && let Some(output) = task_outputs.get(parts[0])
-    {
-        if parts.len() == 2 {
-            return Some(output.clone());
-        }
-        return navigate_json(output, &parts[2..]);
-    }
-
-    None
 }
 
 pub(crate) fn navigate_json(val: &Value, path: &[&str]) -> Option<Value> {
